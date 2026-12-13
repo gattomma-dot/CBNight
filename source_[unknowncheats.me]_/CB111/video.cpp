@@ -299,6 +299,10 @@ void VideoReceiver::DecodeLoop() {
         Publish(frame);
     }
 
+    // The factory is a local: release it while COM is still initialized on this
+    // thread. Letting it destruct after CoUninitialize() faults in the vtable
+    // call (observed as 0xC0000005 in InternalRelease).
+    factory.Reset();
     if (com_ready) CoUninitialize();
 }
 
