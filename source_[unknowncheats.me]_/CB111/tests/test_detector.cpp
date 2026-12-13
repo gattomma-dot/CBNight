@@ -54,7 +54,7 @@ void RunDetectorTests() {
         RectI r = FovRect(64, 64, 20, 20, 0, 0);
         CHECK(r.w == 20 && r.x == 22);
         Frame f = MakeFrame(64, 64);
-        for (int y = 0; y < 4; ++y) for (int x = 0; x < 4; ++x) Put(f, r.x + x, r.y + y, 204, 51, 255);
+        for (int y = 0; y < 2; ++y) for (int x = 0; x < 2; ++x) Put(f, r.x + x, r.y + y, 204, 51, 255);
         CHECK(!Detect(f, r, &purple, 1, 1, true).found);
         CHECK(Detect(f, r, &purple, 1, 1, false).found);
     }

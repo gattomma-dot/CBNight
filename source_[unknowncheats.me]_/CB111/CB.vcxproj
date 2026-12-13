@@ -91,6 +91,8 @@
   <ItemGroup>
     <ClCompile Include="main.cpp" />
     <ClCompile Include="colorbot.cpp" />
+    <ClCompile Include="config.cpp" />
+    <ClCompile Include="detector.cpp" />
     <ClCompile Include="imgui\imgui.cpp" />
     <ClCompile Include="imgui\imgui_draw.cpp" />
     <ClCompile Include="imgui\imgui_tables.cpp" />
@@ -101,6 +103,12 @@
   <ItemGroup>
     <ClInclude Include="colorbot.hpp" />
     <ClInclude Include="capture_overlay.hpp" />
+    <ClInclude Include="config.hpp" />
+    <ClInclude Include="detector.hpp" />
+    <ClInclude Include="frame.hpp" />
+    <ClInclude Include="hsv.hpp" />
+    <ClInclude Include="mjpeg_reassembler.hpp" />
+    <ClInclude Include="valorant.hpp" />
     <ClInclude Include="ui_theme.hpp" />
     <ClInclude Include="ui_main.hpp" />
   </ItemGroup>
