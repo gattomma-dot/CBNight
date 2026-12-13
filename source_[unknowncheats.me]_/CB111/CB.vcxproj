@@ -94,6 +94,7 @@
     <ClCompile Include="config.cpp" />
     <ClCompile Include="detector.cpp" />
     <ClCompile Include="makcu.cpp" />
+    <ClCompile Include="video.cpp" />
     <ClCompile Include="imgui\imgui.cpp" />
     <ClCompile Include="imgui\imgui_draw.cpp" />
     <ClCompile Include="imgui\imgui_tables.cpp" />
@@ -112,6 +113,7 @@
     <ClInclude Include="makcu_proto.hpp" />
     <ClInclude Include="mjpeg_reassembler.hpp" />
     <ClInclude Include="valorant.hpp" />
+    <ClInclude Include="video.hpp" />
     <ClInclude Include="ui_theme.hpp" />
     <ClInclude Include="ui_main.hpp" />
   </ItemGroup>
