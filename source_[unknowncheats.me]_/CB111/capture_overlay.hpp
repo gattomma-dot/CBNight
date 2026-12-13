@@ -1,6 +1,8 @@
 #pragma once
-#include "colorbot.hpp"
+#include <windows.h>
 
+// Screen-space outline of the FOV box. Only used with the local-screen source:
+// with the UDP source the game is on PC1 and there is nothing to outline here.
 class CaptureOverlay {
 public:
     static constexpr int kPadding = 4;
@@ -12,8 +14,8 @@ public:
 
     HWND Window() const { return window_; }
 
-    bool Update(const BotConfig& config) {
-        if (!config.show_capture_area.load()) {
+    bool Update(bool show, int width, int height) {
+        if (!show) {
             if (window_ && visible_) ShowWindow(window_, SW_HIDE);
             visible_ = false;
             failed_ = false;
@@ -21,8 +23,8 @@ public:
         }
         if (failed_ || !EnsureCreated()) { failed_ = true; return false; }
 
-        RECT bounds = CaptureArea::Bounds(GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN),
-            config.capture_x.load(), config.capture_y.load());
+        RECT bounds = Bounds(GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN),
+                             width, height);
         HWND foreground = GetForegroundWindow();
         bool changed = !EqualRect(&bounds, &bounds_);
         if (changed || !visible_ || foreground != foreground_) {
@@ -37,6 +39,16 @@ public:
             foreground_ = foreground;
         }
         return true;
+    }
+
+    static RECT Bounds(int screen_width, int screen_height, int width, int height) {
+        if (width < 1) width = 1;
+        if (height < 1) height = 1;
+        if (width > screen_width) width = screen_width;
+        if (height > screen_height) height = screen_height;
+        const int left = (screen_width - width) / 2;
+        const int top = (screen_height - height) / 2;
+        return RECT{ left, top, left + width, top + height };
     }
 
 private:
@@ -61,8 +73,7 @@ private:
             WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wc.lpszClassName, L"", WS_POPUP,
             0, 0, 1, 1, nullptr, nullptr, instance, this);
         if (!window_) return false;
-        // Exclude the visual guide from GDI capture so the bot samples the screen underneath it.
-        // https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-setwindowdisplayaffinity
+        // Exclude the guide from screen capture so the bot samples what is underneath.
         if (!SetLayeredWindowAttributes(window_, RGB(0, 0, 0), 255, LWA_COLORKEY) ||
             !SetWindowDisplayAffinity(window_, WDA_EXCLUDEFROMCAPTURE)) {
             DestroyWindow(window_);
@@ -81,18 +92,10 @@ private:
         HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
         HPEN shadow = CreatePen(PS_SOLID, 3, RGB(28, 27, 38));
         HGDIOBJ oldPen = SelectObject(dc, shadow);
-        if (width <= 2 || height <= 2)
-            Rectangle(dc, kPadding, kPadding, kPadding + width, kPadding + height);
-        else
-            Ellipse(dc, kPadding, kPadding, kPadding + width, kPadding + height);
+        Rectangle(dc, kPadding, kPadding, kPadding + width, kPadding + height);
         HPEN outline = CreatePen(PS_SOLID, 1, RGB(172, 154, 255));
         SelectObject(dc, outline);
-        if (width == 1 && height == 1)
-            SetPixelV(dc, kPadding, kPadding, RGB(172, 154, 255));
-        else if (width <= 2 || height <= 2)
-            Rectangle(dc, kPadding, kPadding, kPadding + width, kPadding + height);
-        else
-            Ellipse(dc, kPadding, kPadding, kPadding + width, kPadding + height);
+        Rectangle(dc, kPadding, kPadding, kPadding + width, kPadding + height);
         SelectObject(dc, oldPen);
         SelectObject(dc, oldBrush);
         DeleteObject(outline);

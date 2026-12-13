@@ -1,24 +1,66 @@
 #pragma once
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include <d3d11.h>
+
 #include "imgui/imgui.h"
 #include "imgui/imgui_internal.h"
-#include "colorbot.hpp"
+
+#include "config.hpp"
+#include "detector.hpp"
+#include "engine.hpp"
+#include "hsv.hpp"
+#include "makcu.hpp"
+#include "makcu_proto.hpp"
 #include "ui_theme.hpp"
-#include <cstdio>
-#include <string>
+#include "valorant.hpp"
+#include "video.hpp"
 
 namespace UIRenderer {
     using UITheme::Px;
 
+    struct Context {
+        cb::ConfigStore* cfg = nullptr;
+        Engine* engine = nullptr;
+        VideoReceiver* video = nullptr;
+        cb::MakcuDevice* makcu = nullptr;
+        ID3D11Device* device = nullptr;
+        ID3D11DeviceContext* context = nullptr;
+    };
+
     struct MenuState {
         int tab = 0;
-        int binding = 0;
+        int last_tab = 0;
+        int binding = 0;                 // 1 aim, 2 trigger, 3 master; 0 idle
         bool wait_for_release = false;
         int suppressed_key = 0;
         bool overlay_unavailable = false;
+        int pick_preset = -1;            // preset index armed for the eyedropper
+        uint8_t capture_prev_mask = 0;
+        int64_t capture_started_ms = 0;
+        std::string video_error;
+        std::string makcu_status;
+        std::vector<std::string> ports;
+        std::vector<const char*> port_options;
+        int64_t last_port_enum_ms = 0;
+        char bind_ip[64] = "0.0.0.0";
+        bool bind_ip_init = false;
     };
 
     inline MenuState& State() { static MenuState state; return state; }
     inline bool IsCapturingKey() { return State().binding != 0 || State().suppressed_key != 0; }
+
+    inline int64_t NowMs() {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    }
 
     inline std::string GetKeyName(int vkey) {
         switch (vkey) {
@@ -52,28 +94,12 @@ namespace UIRenderer {
         return fallback;
     }
 
-    inline void UpdateKeybind(BotConfig& config) {
-        auto& state = State();
-        if (state.suppressed_key && !(GetAsyncKeyState(state.suppressed_key) & 0x8000))
-            state.suppressed_key = 0;
-        if (!state.binding) return;
-        if (ImGui::GetIO().AppFocusLost) { state.binding = 0; return; }
-        if (state.wait_for_release) {
-            for (int key = 1; key < 256; ++key)
-                if (GetAsyncKeyState(key) & 0x8000) return;
-            state.wait_for_release = false;
-            return;
-        }
-        for (int key = 1; key < 256; ++key) {
-            if (!(GetAsyncKeyState(key) & 0x8000)) continue;
-            if (key != VK_ESCAPE) {
-                if (state.binding == 1) config.shoot_vkey = key;
-                else config.toggle_vkey = key;
-            }
-            state.binding = 0;
-            state.suppressed_key = key;
-            break;
-        }
+    inline std::string BindText(const cb::Bind& bind) {
+        if (bind.kind == 1) return bind.key >= 1 && bind.key <= 5
+                                   ? "Mouse " + std::to_string(bind.key)
+                                   : "None";
+        if (bind.kind == 2 && bind.key > 0) return GetKeyName(bind.key);
+        return "None";
     }
 
     inline void TransparentButtonColors() {
@@ -91,43 +117,66 @@ namespace UIRenderer {
         ImGui::PopFont();
         ImGui::PopStyleColor(4);
         if (State().tab == tab) {
-            float textWidth = ImGui::CalcTextSize(label).x;
+            float text_width = ImGui::CalcTextSize(label).x;
             float center = origin.x + Px(46);
             ImGui::GetWindowDrawList()->AddRectFilled(
-                ImVec2(center - textWidth * 0.5f, origin.y + Px(51)),
-                ImVec2(center + textWidth * 0.5f, origin.y + Px(54)),
+                ImVec2(center - text_width * 0.5f, origin.y + Px(51)),
+                ImVec2(center + text_width * 0.5f, origin.y + Px(54)),
                 ImGui::GetColorU32(UITheme::kAccent), Px(2));
         }
     }
 
-    inline void RailButton(int tab, ImVec2 origin) {
+    inline void RailButton(int tab, ImVec2 origin, const char* name) {
         ImGui::SetCursorScreenPos(origin);
         TransparentButtonColors();
         ImGui::PushID(tab);
         if (ImGui::Button("##Navigation", ImVec2(Px(44), Px(44)))) State().tab = tab;
         ImGui::PopID();
         ImGui::PopStyleColor(3);
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tab == 0 ? "Main" : "Legit");
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", name);
+
         auto* draw = ImGui::GetWindowDrawList();
         ImU32 color = ImGui::GetColorU32(State().tab == tab ? UITheme::kAccent : UITheme::kMuted);
         ImVec2 c(origin.x + Px(22), origin.y + Px(22));
-        if (tab == 0) {
+        switch (tab) {
+        case 0:  // crosshair
             draw->AddCircle(c, Px(7), color, 24, Px(1.5f));
             draw->AddLine(ImVec2(c.x - Px(11), c.y), ImVec2(c.x - Px(4), c.y), color, Px(1.5f));
             draw->AddLine(ImVec2(c.x + Px(4), c.y), ImVec2(c.x + Px(11), c.y), color, Px(1.5f));
             draw->AddLine(ImVec2(c.x, c.y - Px(11)), ImVec2(c.x, c.y - Px(4)), color, Px(1.5f));
             draw->AddLine(ImVec2(c.x, c.y + Px(4)), ImVec2(c.x, c.y + Px(11)), color, Px(1.5f));
-        } else {
-            for (int i = 0; i < 3; ++i) {
-                float y = c.y + Px((i - 1) * 7.0f);
-                float knob = c.x + Px(i == 1 ? 4.0f : -3.0f);
-                draw->AddLine(ImVec2(c.x - Px(9), y), ImVec2(c.x + Px(9), y), color, Px(1.5f));
-                draw->AddCircleFilled(ImVec2(knob, y), Px(2.5f), color, 12);
-            }
+            break;
+        case 1:  // trigger: dot in ring
+            draw->AddCircle(c, Px(9), color, 24, Px(1.5f));
+            draw->AddCircleFilled(c, Px(3), color, 12);
+            break;
+        case 2:  // aim: arrow
+            draw->AddLine(ImVec2(c.x - Px(8), c.y + Px(8)), ImVec2(c.x + Px(6), c.y - Px(6)), color, Px(1.5f));
+            draw->AddLine(ImVec2(c.x + Px(6), c.y - Px(6)), ImVec2(c.x + Px(2), c.y - Px(6)), color, Px(1.5f));
+            draw->AddLine(ImVec2(c.x + Px(6), c.y - Px(6)), ImVec2(c.x + Px(6), c.y - Px(2)), color, Px(1.5f));
+            break;
+        case 3:  // video: screen
+            draw->AddRect(ImVec2(c.x - Px(10), c.y - Px(7)), ImVec2(c.x + Px(10), c.y + Px(7)), color, Px(2), 0, Px(1.5f));
+            draw->AddLine(ImVec2(c.x - Px(4), c.y + Px(11)), ImVec2(c.x + Px(4), c.y + Px(11)), color, Px(1.5f));
+            break;
+        case 4:  // makcu: plug
+            draw->AddRect(ImVec2(c.x - Px(8), c.y - Px(7)), ImVec2(c.x + Px(6), c.y + Px(7)), color, Px(2), 0, Px(1.5f));
+            draw->AddLine(ImVec2(c.x + Px(6), c.y), ImVec2(c.x + Px(11), c.y), color, Px(1.5f));
+            break;
+        default: // binds: keycap grid
+            for (int row = 0; row < 2; ++row)
+                for (int col = 0; col < 3; ++col)
+                    draw->AddRectFilled(
+                        ImVec2(c.x - Px(9) + Px(static_cast<float>(col) * 7.0f),
+                               c.y - Px(6) + Px(static_cast<float>(row) * 7.0f)),
+                        ImVec2(c.x - Px(5) + Px(static_cast<float>(col) * 7.0f),
+                               c.y - Px(2) + Px(static_cast<float>(row) * 7.0f)),
+                        color, Px(1));
+            break;
         }
         if (State().tab == tab)
             draw->AddRectFilled(ImVec2(origin.x + Px(50), origin.y + Px(8)),
-                ImVec2(origin.x + Px(53), origin.y + Px(36)), color, Px(2));
+                                ImVec2(origin.x + Px(53), origin.y + Px(36)), color, Px(2));
     }
 
     struct Layout {
@@ -140,9 +189,9 @@ namespace UIRenderer {
         ImGui::PushFont(UITheme::heading_font);
         ImGui::TextUnformatted(label);
         ImGui::PopFont();
-        float lineY = layout.origin.y + Px(y + 28);
-        ImGui::GetWindowDrawList()->AddLine(ImVec2(layout.left, lineY), ImVec2(layout.right, lineY),
-            ImGui::GetColorU32(ImGuiCol_Separator));
+        float line_y = layout.origin.y + Px(y + 28);
+        ImGui::GetWindowDrawList()->AddLine(ImVec2(layout.left, line_y), ImVec2(layout.right, line_y),
+                                            ImGui::GetColorU32(ImGuiCol_Separator));
     }
 
     inline void RowLabel(const Layout& layout, const char* label, float y) {
@@ -160,42 +209,43 @@ namespace UIRenderer {
         ImGui::PopStyleColor(3);
         auto* draw = ImGui::GetWindowDrawList();
         draw->AddRectFilled(pos, ImVec2(pos.x + Px(42), pos.y + Px(22)),
-            enabled ? ImGui::GetColorU32(UITheme::kAccent) : IM_COL32(38, 38, 53, 255), Px(11));
+                            enabled ? ImGui::GetColorU32(UITheme::kAccent) : IM_COL32(38, 38, 53, 255), Px(11));
         draw->AddCircleFilled(ImVec2(pos.x + Px(enabled ? 31.0f : 11.0f), pos.y + Px(11)),
-            Px(7), enabled ? IM_COL32(240, 237, 255, 255) : IM_COL32(149, 149, 166, 255), 24);
+                              Px(7), enabled ? IM_COL32(240, 237, 255, 255) : IM_COL32(149, 149, 166, 255), 24);
         ImGui::SetCursorScreenPos(ImVec2(layout.right - Px(83), layout.origin.y + Px(y + 7)));
         ImGui::TextColored(enabled ? UITheme::kText : UITheme::kMuted, "%s", enabled ? "On" : "Off");
         return changed;
     }
 
-    inline bool StepperRow(const Layout& layout, const char* label, const char* id, float y, int& value) {
+    inline bool StepperRow(const Layout& layout, const char* label, const char* id, float y,
+                           int& value, int min_value, int max_value, const char* suffix = "px") {
         RowLabel(layout, label, y);
-        int previous = value;
-        value = CaptureArea::ClampSize(value);
+        const int previous = value;
+        value = (std::max)(min_value, (std::min)(value, max_value));
         ImVec2 pos(layout.control, layout.origin.y + Px(y));
         auto* draw = ImGui::GetWindowDrawList();
         draw->AddRectFilled(pos, ImVec2(layout.right, pos.y + Px(32)),
-            ImGui::GetColorU32(ImGuiCol_FrameBg), Px(5));
+                            ImGui::GetColorU32(ImGuiCol_FrameBg), Px(5));
         ImGui::PushID(id);
         TransparentButtonColors();
         ImGui::PushButtonRepeat(true);
         ImGui::SetCursorScreenPos(ImVec2(pos.x + Px(4), pos.y));
-        ImGui::BeginDisabled(value <= CaptureArea::kMinSize);
+        ImGui::BeginDisabled(value <= min_value);
         if (ImGui::Button("-", ImVec2(Px(32), Px(32)))) --value;
         ImGui::EndDisabled();
         ImGui::SetCursorScreenPos(ImVec2(layout.right - Px(36), pos.y));
-        ImGui::BeginDisabled(value >= CaptureArea::kMaxSize);
+        ImGui::BeginDisabled(value >= max_value);
         if (ImGui::Button("+", ImVec2(Px(32), Px(32)))) ++value;
         ImGui::EndDisabled();
         ImGui::PopButtonRepeat();
         ImGui::PopStyleColor(3);
         ImGui::PopID();
-        value = CaptureArea::ClampSize(value);
-        char text[16];
-        std::snprintf(text, sizeof(text), "%d px", value);
-        float textWidth = ImGui::CalcTextSize(text).x;
-        draw->AddText(ImVec2((pos.x + layout.right - textWidth) * 0.5f, pos.y + Px(7)),
-            ImGui::GetColorU32(UITheme::kText), text);
+        value = (std::max)(min_value, (std::min)(value, max_value));
+        char text[32];
+        std::snprintf(text, sizeof(text), "%d %s", value, suffix);
+        float text_width = ImGui::CalcTextSize(text).x;
+        draw->AddText(ImVec2((pos.x + layout.right - text_width) * 0.5f, pos.y + Px(7)),
+                      ImGui::GetColorU32(UITheme::kText), text);
         return value != previous;
     }
 
@@ -213,72 +263,129 @@ namespace UIRenderer {
         float width = layout.right - Px(88) - layout.control;
         ImVec2 pos(layout.control, layout.origin.y + Px(y));
         ImGui::SetCursorScreenPos(pos);
-        // The bundled SliderInt overrides widths and colors. Keep its input behavior
-        // with explicit bounds, then draw the menu's own track and thumb.
         auto* window = ImGui::GetCurrentWindow();
         auto& context = *GImGui;
-        ImGuiID sliderId = window->GetID("##Slider");
+        ImGuiID slider_id = window->GetID("##Slider");
         ImRect bounds(pos, ImVec2(pos.x + width, pos.y + Px(30)));
         ImGui::ItemSize(bounds);
-        if (!ImGui::ItemAdd(bounds, sliderId)) { ImGui::PopID(); return changed; }
-        bool hovered = ImGui::ItemHoverable(bounds, sliderId);
-        if ((hovered && ImGui::IsMouseClicked(0)) || context.NavActivateId == sliderId || context.NavActivateInputId == sliderId) {
-            ImGui::SetActiveID(sliderId, window);
-            ImGui::SetFocusID(sliderId, window);
+        if (!ImGui::ItemAdd(bounds, slider_id)) { ImGui::PopID(); return changed; }
+        bool hovered = ImGui::ItemHoverable(bounds, slider_id);
+        if ((hovered && ImGui::IsMouseClicked(0)) || context.NavActivateId == slider_id ||
+            context.NavActivateInputId == slider_id) {
+            ImGui::SetActiveID(slider_id, window);
+            ImGui::SetFocusID(slider_id, window);
             ImGui::FocusWindow(window);
             context.ActiveIdUsingNavDirMask |= (1 << ImGuiDir_Left) | (1 << ImGuiDir_Right);
         }
         ImRect grab;
-        bool sliderChanged = ImGui::SliderBehavior(bounds, sliderId, ImGuiDataType_S32,
-            &value, &min, &max, "%d", ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_NoInput, &grab);
-        if (sliderChanged) ImGui::MarkItemEdited(sliderId);
-        changed |= sliderChanged;
-        bool active = context.ActiveId == sliderId || hovered;
+        bool slider_changed = ImGui::SliderBehavior(bounds, slider_id, ImGuiDataType_S32,
+                                                    &value, &min, &max, "%d",
+                                                    ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_NoInput,
+                                                    &grab);
+        if (slider_changed) ImGui::MarkItemEdited(slider_id);
+        changed |= slider_changed;
+        bool active = context.ActiveId == slider_id || hovered;
         auto* draw = ImGui::GetWindowDrawList();
-        float centerY = (bounds.Min.y + bounds.Max.y) * 0.5f;
-        float startX = pos.x + Px(8);
-        float endX = bounds.Max.x - Px(8);
-        float knobX = (grab.Min.x + grab.Max.x) * 0.5f;
-        draw->AddRectFilled(ImVec2(startX, centerY - Px(3)), ImVec2(endX, centerY + Px(3)),
-            IM_COL32(24, 24, 36, 255), Px(3));
-        draw->AddRectFilled(ImVec2(startX, centerY - Px(3)), ImVec2(knobX, centerY + Px(3)),
-            ImGui::GetColorU32(UITheme::kAccent), Px(3));
-        draw->AddCircleFilled(ImVec2(knobX, centerY), Px(active ? 6.0f : 5.0f),
-            active ? IM_COL32(155, 134, 255, 255) : IM_COL32(129, 107, 247, 255), 24);
-        ImGui::RenderNavHighlight(bounds, sliderId);
+        float center_y = (bounds.Min.y + bounds.Max.y) * 0.5f;
+        float start_x = pos.x + Px(8);
+        float end_x = bounds.Max.x - Px(8);
+        float knob_x = (grab.Min.x + grab.Max.x) * 0.5f;
+        draw->AddRectFilled(ImVec2(start_x, center_y - Px(3)), ImVec2(end_x, center_y + Px(3)),
+                            IM_COL32(24, 24, 36, 255), Px(3));
+        draw->AddRectFilled(ImVec2(start_x, center_y - Px(3)), ImVec2(knob_x, center_y + Px(3)),
+                            ImGui::GetColorU32(UITheme::kAccent), Px(3));
+        draw->AddCircleFilled(ImVec2(knob_x, center_y), Px(active ? 6.0f : 5.0f),
+                              active ? IM_COL32(155, 134, 255, 255) : IM_COL32(129, 107, 247, 255), 24);
+        ImGui::RenderNavHighlight(bounds, slider_id);
+        ImGui::PopID();
+        return changed;
+    }
+
+    inline bool FloatRow(const Layout& layout, const char* label, const char* id,
+                         float y, float& value, float min, float max, const char* format) {
+        RowLabel(layout, label, y);
+        ImGui::PushID(id);
+        ImGui::SetCursorScreenPos(ImVec2(layout.right - Px(80), layout.origin.y + Px(y)));
+        ImGui::SetNextItemWidth(Px(80));
+        ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0, 0, 0, 0));
+        bool changed = ImGui::DragFloat("##Value", &value, (max - min) / 200.0f, min, max, format,
+                                        ImGuiSliderFlags_AlwaysClamp);
+        ImGui::PopStyleColor();
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Drag to adjust. Ctrl + click to type a value.");
+
+        float width = layout.right - Px(98) - layout.control;
+        ImVec2 pos(layout.control, layout.origin.y + Px(y));
+        ImGui::SetCursorScreenPos(pos);
+        auto* window = ImGui::GetCurrentWindow();
+        auto& context = *GImGui;
+        ImGuiID slider_id = window->GetID("##Slider");
+        ImRect bounds(pos, ImVec2(pos.x + width, pos.y + Px(30)));
+        ImGui::ItemSize(bounds);
+        if (!ImGui::ItemAdd(bounds, slider_id)) { ImGui::PopID(); return changed; }
+        bool hovered = ImGui::ItemHoverable(bounds, slider_id);
+        if ((hovered && ImGui::IsMouseClicked(0)) || context.NavActivateId == slider_id ||
+            context.NavActivateInputId == slider_id) {
+            ImGui::SetActiveID(slider_id, window);
+            ImGui::SetFocusID(slider_id, window);
+            ImGui::FocusWindow(window);
+            context.ActiveIdUsingNavDirMask |= (1 << ImGuiDir_Left) | (1 << ImGuiDir_Right);
+        }
+        ImRect grab;
+        bool slider_changed = ImGui::SliderBehavior(bounds, slider_id, ImGuiDataType_Float,
+                                                    &value, &min, &max, format,
+                                                    ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_NoInput,
+                                                    &grab);
+        if (slider_changed) ImGui::MarkItemEdited(slider_id);
+        changed |= slider_changed;
+        bool active = context.ActiveId == slider_id || hovered;
+        auto* draw = ImGui::GetWindowDrawList();
+        float center_y = (bounds.Min.y + bounds.Max.y) * 0.5f;
+        float start_x = pos.x + Px(8);
+        float end_x = bounds.Max.x - Px(8);
+        float knob_x = (grab.Min.x + grab.Max.x) * 0.5f;
+        draw->AddRectFilled(ImVec2(start_x, center_y - Px(3)), ImVec2(end_x, center_y + Px(3)),
+                            IM_COL32(24, 24, 36, 255), Px(3));
+        draw->AddRectFilled(ImVec2(start_x, center_y - Px(3)), ImVec2(knob_x, center_y + Px(3)),
+                            ImGui::GetColorU32(UITheme::kAccent), Px(3));
+        draw->AddCircleFilled(ImVec2(knob_x, center_y), Px(active ? 6.0f : 5.0f),
+                              active ? IM_COL32(155, 134, 255, 255) : IM_COL32(129, 107, 247, 255), 24);
+        ImGui::RenderNavHighlight(bounds, slider_id);
         ImGui::PopID();
         return changed;
     }
 
     inline bool ComboField(const Layout& layout, const char* id, float y, int& selected,
-                           const char* const* options, int count, bool colorSwatch = false) {
+                           const char* const* options, int count, bool color_swatch = false) {
         ImGui::PushID(id);
         ImVec2 pos(layout.control, layout.origin.y + Px(y));
         float width = layout.right - layout.control;
         ImGui::SetCursorScreenPos(pos);
         if (ImGui::Button("##Field", ImVec2(width, Px(32)))) ImGui::OpenPopup("Options");
         auto* draw = ImGui::GetWindowDrawList();
-        draw->AddText(ImVec2(pos.x + Px(colorSwatch ? 32.0f : 12.0f), pos.y + Px(7)),
-            ImGui::GetColorU32(UITheme::kText), options[selected]);
-        if (colorSwatch)
+        draw->AddText(ImVec2(pos.x + Px(color_swatch ? 32.0f : 12.0f), pos.y + Px(7)),
+                      ImGui::GetColorU32(UITheme::kText), options[selected]);
+        if (color_swatch)
             draw->AddCircleFilled(ImVec2(pos.x + Px(17), pos.y + Px(16)), Px(4), IM_COL32(155, 100, 245, 255), 20);
         ImU32 arrow = ImGui::GetColorU32(UITheme::kMuted);
-        draw->AddLine(ImVec2(layout.right - Px(21), pos.y + Px(14)), ImVec2(layout.right - Px(17), pos.y + Px(18)), arrow, Px(1.4f));
-        draw->AddLine(ImVec2(layout.right - Px(17), pos.y + Px(18)), ImVec2(layout.right - Px(13), pos.y + Px(14)), arrow, Px(1.4f));
+        draw->AddLine(ImVec2(layout.right - Px(21), pos.y + Px(14)),
+                      ImVec2(layout.right - Px(17), pos.y + Px(18)), arrow, Px(1.4f));
+        draw->AddLine(ImVec2(layout.right - Px(17), pos.y + Px(18)),
+                      ImVec2(layout.right - Px(13), pos.y + Px(14)), arrow, Px(1.4f));
         bool changed = false;
-        float popupHeight = Px(12.0f + static_cast<float>(count) * 30.0f) +
-            ImGui::GetStyle().ItemSpacing.y * static_cast<float>(count - 1);
-        float popupY = pos.y + Px(36);
-        if (popupY + popupHeight > ImGui::GetIO().DisplaySize.y - Px(12))
-            popupY = pos.y - popupHeight - Px(4);
-        ImGui::SetNextWindowPos(ImVec2(pos.x, popupY));
+        float popup_height = Px(12.0f + static_cast<float>(count) * 30.0f) +
+                             ImGui::GetStyle().ItemSpacing.y * static_cast<float>(count - 1);
+        float popup_y = pos.y + Px(36);
+        if (popup_y + popup_height > ImGui::GetIO().DisplaySize.y - Px(12))
+            popup_y = pos.y - popup_height - Px(4);
+        ImGui::SetNextWindowPos(ImVec2(pos.x, popup_y));
         ImGui::SetNextWindowSize(ImVec2(width, 0));
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(Px(6), Px(6)));
         if (ImGui::BeginPopup("Options", ImGuiWindowFlags_NoSavedSettings)) {
             ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0, 0.5f));
             for (int i = 0; i < count; ++i) {
                 ImGui::PushID(i);
-                ImGui::PushStyleColor(ImGuiCol_Button, i == selected ? ImVec4(0.16f, 0.12f, 0.29f, 1.0f) : ImVec4(0, 0, 0, 0));
+                ImGui::PushStyleColor(ImGuiCol_Button, i == selected ? ImVec4(0.16f, 0.12f, 0.29f, 1.0f)
+                                                                     : ImVec4(0, 0, 0, 0));
                 if (ImGui::Button(options[i], ImVec2(width - Px(12), Px(30)))) {
                     selected = i;
                     changed = true;
@@ -286,8 +393,9 @@ namespace UIRenderer {
                 }
                 if (i == selected) {
                     ImVec2 item = ImGui::GetItemRectMin();
-                    ImGui::RenderCheckMark(ImGui::GetWindowDrawList(), ImVec2(layout.right - Px(31), item.y + Px(10)),
-                        ImGui::GetColorU32(UITheme::kAccent), Px(10));
+                    ImGui::RenderCheckMark(ImGui::GetWindowDrawList(),
+                                           ImVec2(layout.right - Px(31), item.y + Px(10)),
+                                           ImGui::GetColorU32(UITheme::kAccent), Px(10));
                     ImGui::SetItemDefaultFocus();
                 }
                 ImGui::PopStyleColor();
@@ -301,31 +409,667 @@ namespace UIRenderer {
         return changed;
     }
 
-    inline void KeybindRow(const Layout& layout, const char* label, float y, int binding, int key) {
-        RowLabel(layout, label, y);
+    inline bool TextFieldRow(const Layout& layout, const char* id, float y, char* buffer, size_t size) {
+        ImGui::PushID(id);
         ImGui::SetCursorScreenPos(ImVec2(layout.control, layout.origin.y + Px(y)));
-        ImGui::PushID(binding);
-        bool listening = State().binding == binding;
-        if (listening) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.69f, 0.61f, 1.0f, 1.0f));
-        std::string text = listening ? "Press a key..." : GetKeyName(key);
-        std::string buttonLabel = text + "###Keybind";
-        if (ImGui::Button(buttonLabel.c_str(), ImVec2(layout.right - layout.control, Px(32)))) {
-            State().binding = binding;
-            State().wait_for_release = true;
+        ImGui::SetNextItemWidth(layout.right - layout.control);
+        bool changed = ImGui::InputText("##text", buffer, size);
+        ImGui::PopID();
+        return changed;
+    }
+
+    inline bool CheckboxChip(const char* label, bool& value, ImVec2 pos, float width) {
+        ImGui::PushID(label);
+        ImGui::SetCursorScreenPos(pos);
+        const bool clicked = ImGui::InvisibleButton("##chip", ImVec2(width, Px(26)));
+        ImGui::PopID();
+
+        auto* draw = ImGui::GetWindowDrawList();
+        const bool hovered = ImGui::IsItemHovered();
+        const ImU32 border = value ? ImGui::GetColorU32(UITheme::kAccent)
+                                   : (hovered ? IM_COL32(90, 90, 112, 255) : IM_COL32(54, 54, 70, 255));
+        draw->AddRectFilled(pos, ImVec2(pos.x + width, pos.y + Px(26)),
+                            value ? IM_COL32(40, 32, 66, 255) : IM_COL32(22, 22, 33, 255), Px(5));
+        draw->AddRect(pos, ImVec2(pos.x + width, pos.y + Px(26)), border, Px(5));
+
+        ImVec2 box(pos.x + Px(8), pos.y + Px(6));
+        draw->AddRect(box, ImVec2(box.x + Px(14), box.y + Px(14)), border, Px(3));
+        if (value) {
+            draw->AddLine(ImVec2(box.x + Px(3), box.y + Px(7)), ImVec2(box.x + Px(6), box.y + Px(11)),
+                          ImGui::GetColorU32(UITheme::kAccent), Px(1.8f));
+            draw->AddLine(ImVec2(box.x + Px(6), box.y + Px(11)), ImVec2(box.x + Px(11), box.y + Px(3)),
+                          ImGui::GetColorU32(UITheme::kAccent), Px(1.8f));
         }
-        if (listening) {
-            ImGui::PopStyleColor();
+        draw->AddText(ImVec2(pos.x + Px(30), pos.y + Px(5)),
+                      ImGui::GetColorU32(value ? UITheme::kText : UITheme::kMuted), label);
+        if (clicked) value = !value;
+        return clicked;
+    }
+
+    inline void ColorSwatch(ImVec2 pos, ImVec2 size, const cb::HsvRange& range) {
+        auto* draw = ImGui::GetWindowDrawList();
+        draw->AddRectFilled(pos, ImVec2(pos.x + size.x, pos.y + size.y), IM_COL32(20, 20, 30, 255), Px(4));
+        const int steps = 48;
+        const float step_w = size.x / static_cast<float>(steps);
+        for (int i = 0; i < steps; ++i) {
+            const float t = (static_cast<float>(i) + 0.5f) / static_cast<float>(steps);
+            const float hue = range.h_low + (range.h_high - range.h_low) * t;
+            const ImU32 color = ImGui::ColorConvertFloat4ToU32(
+                ImColor::HSV(hue / 360.0f, range.s_high / 100.0f, range.v_high / 100.0f).Value);
+            draw->AddRectFilled(ImVec2(pos.x + i * step_w, pos.y),
+                                ImVec2(pos.x + (i + 1) * step_w + 0.5f, pos.y + size.y), color);
+        }
+        draw->AddRect(pos, ImVec2(pos.x + size.x, pos.y + size.y), IM_COL32(60, 60, 82, 255), Px(4));
+    }
+
+    inline bool ColorBlock(const Layout& layout, cb::Config& cfg, int index, const char* name,
+                           float y, int& pick_preset) {
+        cb::ColorPreset& preset = cfg.colors[index];
+        bool changed = false;
+        ImGui::PushID(index);
+
+        if (CheckboxChip(name, preset.enabled, ImVec2(layout.left, layout.origin.y + Px(y)), Px(124)))
+            changed = true;
+
+        ColorSwatch(ImVec2(layout.left + Px(136), layout.origin.y + Px(y + 2)),
+                    ImVec2(Px(150), Px(24)), preset.range);
+
+        ImGui::SetCursorScreenPos(ImVec2(layout.left + Px(298), layout.origin.y + Px(y)));
+        if (ImGui::Button(pick_preset == index ? "Picking..." : "Pick", ImVec2(Px(72), Px(26)))) {
+            pick_preset = (pick_preset == index) ? -1 : index;
+        }
+
+        float field_w = (layout.right - layout.left) / 6.0f - Px(8);
+        const char* labels[6] = { "H low", "H high", "S low", "S high", "V low", "V high" };
+        float* values[6] = { &preset.range.h_low, &preset.range.h_high, &preset.range.s_low,
+                             &preset.range.s_high, &preset.range.v_low, &preset.range.v_high };
+        for (int i = 0; i < 6; ++i) {
+            ImGui::PushID(i);
+            ImGui::SetCursorScreenPos(ImVec2(layout.left + (field_w + Px(8)) * i,
+                                             layout.origin.y + Px(y + 34)));
+            ImGui::SetNextItemWidth(field_w);
+            const float max_value = (i < 2) ? 360.0f : 100.0f;
+            if (ImGui::DragFloat("##field", values[i], 0.5f, 0.0f, max_value, "%.0f",
+                                 ImGuiSliderFlags_AlwaysClamp))
+                changed = true;
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", labels[i]);
+            ImGui::PopID();
+        }
+        ImGui::PopID();
+        return changed;
+    }
+
+    inline const char* const* WeaponNames() {
+        static const char* names[cb::kWeaponCount];
+        static bool init = false;
+        if (!init) {
+            for (int i = 0; i < cb::kWeaponCount; ++i) names[i] = cb::kWeapons[i].name;
+            init = true;
+        }
+        return names;
+    }
+
+    inline const char* const* AimPresetNames() {
+        static const char* names[cb::kAimPresetCount];
+        static bool init = false;
+        if (!init) {
+            for (int i = 0; i < cb::kAimPresetCount; ++i) names[i] = cb::kAimPresets[i].name;
+            init = true;
+        }
+        return names;
+    }
+
+    // ---- D3D11 preview texture ------------------------------------------------
+
+    struct PreviewTexture {
+        ID3D11Texture2D* texture = nullptr;
+        ID3D11ShaderResourceView* srv = nullptr;
+        int w = 0;
+        int h = 0;
+        uint64_t seq = 0;
+
+        void Release() {
+            if (srv) { srv->Release(); srv = nullptr; }
+            if (texture) { texture->Release(); texture = nullptr; }
+            w = h = 0;
+            seq = 0;
+        }
+
+        bool Create(ID3D11Device* device, int width, int height) {
+            Release();
+            if (!device || width <= 0 || height <= 0) return false;
+            D3D11_TEXTURE2D_DESC desc{};
+            desc.Width = static_cast<UINT>(width);
+            desc.Height = static_cast<UINT>(height);
+            desc.MipLevels = 1;
+            desc.ArraySize = 1;
+            desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            desc.SampleDesc.Count = 1;
+            desc.Usage = D3D11_USAGE_DEFAULT;
+            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            if (FAILED(device->CreateTexture2D(&desc, nullptr, &texture))) { Release(); return false; }
+            D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc{};
+            srv_desc.Format = desc.Format;
+            srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            srv_desc.Texture2D.MipLevels = 1;
+            if (FAILED(device->CreateShaderResourceView(texture, &srv_desc, &srv))) {
+                Release();
+                return false;
+            }
+            w = width;
+            h = height;
+            return true;
+        }
+
+        void Update(ID3D11DeviceContext* context, const Frame& frame) {
+            if (!texture || !context) return;
+            context->UpdateSubresource(texture, 0, nullptr, frame.bgra.data(),
+                                       static_cast<UINT>(frame.stride), 0);
+        }
+    };
+
+    inline PreviewTexture& Preview() {
+        static PreviewTexture texture;
+        return texture;
+    }
+
+    inline void RenderPreview(Context& ctx, const Layout& layout, float y) {
+        auto& state = State();
+        FramePtr frame = ctx.video ? ctx.video->Latest() : nullptr;
+        auto& texture = Preview();
+
+        ImVec2 box_min(layout.left, layout.origin.y + Px(y));
+        ImVec2 box_max(layout.right, layout.origin.y + ImGui::GetIO().DisplaySize.y - Px(40));
+        auto* draw = ImGui::GetWindowDrawList();
+        draw->AddRectFilled(box_min, box_max, IM_COL32(12, 12, 20, 255), Px(6));
+        draw->AddRect(box_min, box_max, IM_COL32(40, 40, 56, 255), Px(6));
+
+        if (!frame || frame->width <= 0 || frame->height <= 0) {
+            ImGui::SetCursorScreenPos(ImVec2(box_min.x + Px(12), box_min.y + Px(10)));
+            ImGui::TextColored(UITheme::kMuted, "No frame — connect the video source.");
+            return;
+        }
+
+        if (texture.w != frame->width || texture.h != frame->height || !texture.srv)
+            texture.Create(ctx.device, frame->width, frame->height);
+        if (texture.srv && frame->seq != texture.seq) {
+            texture.Update(ctx.context, *frame);
+            texture.seq = frame->seq;
+        }
+        if (!texture.srv) return;
+
+        const float available_w = box_max.x - box_min.x - Px(12);
+        const float available_h = box_max.y - box_min.y - Px(12);
+        const float scale = (std::min)(available_w / static_cast<float>(frame->width),
+                                       available_h / static_cast<float>(frame->height));
+        ImVec2 image_size(frame->width * scale, frame->height * scale);
+        ImVec2 image_pos(box_min.x + (box_max.x - box_min.x - image_size.x) * 0.5f,
+                         box_min.y + (box_max.y - box_min.y - image_size.y) * 0.5f);
+
+        ImGui::SetCursorScreenPos(image_pos);
+        ImGui::Image(texture.srv, image_size);
+
+        const cb::Config cfg = ctx.cfg->Snapshot();
+        const RectI roi = FovRect(frame->width, frame->height, cfg.fov_w, cfg.fov_h,
+                                  cfg.fov_off_x, cfg.fov_off_y);
+        auto map = [image_pos, scale](float x, float y_value) {
+            return ImVec2(image_pos.x + x * scale, image_pos.y + y_value * scale);
+        };
+        draw->AddRect(map(static_cast<float>(roi.x), static_cast<float>(roi.y)),
+                      map(static_cast<float>(roi.x + roi.w), static_cast<float>(roi.y + roi.h)),
+                      IM_COL32(160, 140, 255, 220), 0.0f, 0, Px(1.5f));
+        ImVec2 center = map(frame->width * 0.5f, frame->height * 0.5f);
+        draw->AddLine(ImVec2(center.x - Px(8), center.y), ImVec2(center.x + Px(8), center.y),
+                      IM_COL32(255, 255, 255, 150));
+        draw->AddLine(ImVec2(center.x, center.y - Px(8)), ImVec2(center.x, center.y + Px(8)),
+                      IM_COL32(255, 255, 255, 150));
+
+        if (state.pick_preset >= 0 && ImGui::IsItemHovered() && ImGui::IsMouseClicked(0)) {
+            const ImVec2 mouse = ImGui::GetIO().MousePos;
+            const float u = (mouse.x - image_pos.x) / image_size.x;
+            const float v = (mouse.y - image_pos.y) / image_size.y;
+            if (u >= 0.0f && u < 1.0f && v >= 0.0f && v < 1.0f) {
+                const int px = (std::min)(frame->width - 1, static_cast<int>(u * frame->width));
+                const int py = (std::min)(frame->height - 1, static_cast<int>(v * frame->height));
+                const uint8_t* pixel = frame->bgra.data() + static_cast<size_t>(py) * frame->stride +
+                                       static_cast<size_t>(px) * 4;
+                const cb::Hsv hsv = cb::RgbToHsv(pixel[2], pixel[1], pixel[0]);
+                const float tolerance = (std::max)(1.0f, cfg.tolerance);
+                const int preset = state.pick_preset;
+                ctx.cfg->Edit([&](cb::Config& c) {
+                    c.colors[preset].range = cb::RangeAround(hsv, tolerance, tolerance);
+                    c.colors[preset].enabled = true;
+                });
+                state.pick_preset = -1;
+            }
+        }
+    }
+
+    // ---- Bind capture ---------------------------------------------------------
+
+    inline void SetBind(Context& ctx, int which, int kind, int key) {
+        ctx.cfg->Edit([which, kind, key](cb::Config& c) {
+            cb::Bind* bind = which == 1 ? &c.aim_bind : (which == 2 ? &c.trigger_bind : &c.toggle_bind);
+            bind->kind = kind;
+            bind->key = key;
+        });
+    }
+
+    inline void UpdateBindCapture(Context& ctx) {
+        auto& state = State();
+        if (state.binding == 0) return;
+        if (ImGui::GetIO().AppFocusLost) { state.binding = 0; return; }
+        if (GetAsyncKeyState(VK_ESCAPE) & 0x8000) { state.binding = 0; return; }
+        if (ImGui::IsMouseDown(0)) return;   // ignore the click that armed capture
+
+        if (ctx.makcu && ctx.makcu->Connected()) {
+            const uint8_t mask = ctx.makcu->Buttons();
+            const uint8_t rising = static_cast<uint8_t>(mask & ~state.capture_prev_mask);
+            state.capture_prev_mask = mask;
+            if (rising) {
+                for (int bit = 0; bit < 5; ++bit) {
+                    if (rising & (1u << bit)) {
+                        SetBind(ctx, state.binding, 1, bit + 1);
+                        state.binding = 0;
+                        return;
+                    }
+                }
+            }
+        }
+
+        // Local keyboard fallback (and the main path when the MAKCU is not up).
+        for (int key = 1; key < 256; ++key) {
+            if (key == VK_ESCAPE) continue;
+            if (GetAsyncKeyState(key) & 0x8000) {
+                SetBind(ctx, state.binding, 2, key);
+                state.binding = 0;
+                return;
+            }
+        }
+    }
+
+    inline void EnsurePorts(Context& ctx) {
+        auto& state = State();
+        const int64_t now = NowMs();
+        if (now - state.last_port_enum_ms < 1000 && !state.ports.empty()) return;
+        state.last_port_enum_ms = now;
+
+        state.ports.clear();
+        state.ports.push_back("AUTO");
+        for (const std::string& port : cb::MakcuDevice::EnumeratePorts())
+            if (port != "AUTO") state.ports.push_back(port);
+
+        const cb::Config cfg = ctx.cfg->Snapshot();
+        bool found = false;
+        for (const std::string& port : state.ports)
+            if (port == cfg.com_port) found = true;
+        if (!found) state.ports.push_back(cfg.com_port);
+
+        state.port_options.clear();
+        for (const std::string& port : state.ports) state.port_options.push_back(port.c_str());
+    }
+
+    // ---- Tabs ------------------------------------------------------------------
+
+    inline void RenderMain(const Layout& layout, Context& ctx) {
+        auto& state = State();
+        cb::Config cfg = ctx.cfg->Snapshot();
+        bool changed = false;
+
+        Section(layout, "Master", 82);
+        bool enabled = cfg.enabled;
+        if (ToggleRow(layout, "Enable", "##Enable", 124, enabled)) {
+            cfg.enabled = enabled;
+            changed = true;
+        }
+
+        RowLabel(layout, "Mode", 164);
+        const char* modes[] = { "Trigger only", "Aim only", "Both" };
+        int mode = cfg.mode;
+        if (ComboField(layout, "ModeCombo", 164, mode, modes, 3)) {
+            cfg.mode = mode;
+            changed = true;
+        }
+
+        Section(layout, "Enemy colors", 214);
+        if (ColorBlock(layout, cfg, 0, "Purple", 256, state.pick_preset)) changed = true;
+        if (ColorBlock(layout, cfg, 1, "Yellow", 322, state.pick_preset)) changed = true;
+        if (ColorBlock(layout, cfg, 2, "Yellow 2", 388, state.pick_preset)) changed = true;
+
+        if (FloatRow(layout, "Tolerance", "Tolerance", 456, cfg.tolerance, 0.0f, 50.0f, "%.1f"))
+            changed = true;
+        if (StepperRow(layout, "Min pixels", "MinPixels", 496, cfg.min_pixels, 1, 50, "px"))
+            changed = true;
+
+        const EngineStats engine = ctx.engine ? ctx.engine->Stats() : EngineStats{};
+        ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(540)));
+        ImGui::TextColored(UITheme::kMuted, "Engine %d fps · %llu frames · %llu detections",
+                           engine.fps, static_cast<unsigned long long>(engine.frames),
+                           static_cast<unsigned long long>(engine.detections));
+
+        ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(566)));
+        ImGui::TextColored(UITheme::kMuted, "%s",
+                           state.pick_preset >= 0
+                               ? "Eyedropper armed: click the preview on the Video tab."
+                               : "All enabled colors are matched at once. Pick arms the eyedropper.");
+
+        if (changed) ctx.cfg->Update(cfg);
+    }
+
+    inline void RenderTrigger(const Layout& layout, Context& ctx) {
+        cb::Config cfg = ctx.cfg->Snapshot();
+        bool changed = false;
+
+        Section(layout, "Trigger", 82);
+
+        RowLabel(layout, "Weapon preset", 124);
+        int weapon = cfg.weapon_preset;
+        if (weapon < 0 || weapon >= cb::kWeaponCount) weapon = 0;
+        if (ComboField(layout, "Weapon", 124, weapon, WeaponNames(), cb::kWeaponCount)) {
+            cfg.weapon_preset = weapon;
+            cfg.trigger_cooldown_ms = cb::kWeapons[weapon].cooldown_ms;
+            cfg.hold_ms = cb::kWeapons[weapon].hold_ms;
+            changed = true;
+        }
+
+        if (SliderRow(layout, "Cooldown", "Cooldown", 164, cfg.trigger_cooldown_ms, 1, 2000, "%d ms"))
+            changed = true;
+        if (SliderRow(layout, "Hold", "Hold", 204, cfg.hold_ms, 1, 200, "%d ms"))
+            changed = true;
+        if (SliderRow(layout, "Random jitter", "Rand", 244, cfg.hold_rand_ms, 0, 50, "±%d ms"))
+            changed = true;
+        if (SliderRow(layout, "Click count", "Clicks", 284, cfg.click_count, 1, 10, "%d"))
+            changed = true;
+
+        ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(332)));
+        if (ImGui::Button("Send test click", ImVec2(Px(180), Px(32)))) {
+            if (ctx.makcu && ctx.makcu->Connected()) {
+                const int count = (std::max)(1, cfg.click_count);
+                ctx.makcu->Send(cb::makcu::CmdClick(1, count, cfg.hold_ms));
+            }
+        }
+
+        ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(380)));
+        ImGui::TextColored(UITheme::kMuted, "%s",
+                           ctx.makcu && ctx.makcu->Connected()
+                               ? "Click is injected by the MAKCU on PC1."
+                               : "MAKCU disconnected: no click can be injected.");
+
+        if (changed) ctx.cfg->Update(cfg);
+    }
+
+    inline void RenderAim(const Layout& layout, Context& ctx) {
+        cb::Config cfg = ctx.cfg->Snapshot();
+        bool changed = false;
+
+        Section(layout, "Aim", 82);
+
+        if (FloatRow(layout, "Sensitivity", "Sens", 124, cfg.sens, 0.01f, 2.0f, "%.3f"))
+            changed = true;
+
+        RowLabel(layout, "Resolution", 164);
+        int preset = -1;
+        for (int i = 0; i < cb::kAimPresetCount; ++i)
+            if (cb::kAimPresets[i].width == cfg.game_width) preset = i;
+        if (preset < 0) preset = 0;
+        if (ComboField(layout, "Resolution", 164, preset, AimPresetNames(), cb::kAimPresetCount)) {
+            cfg.game_width = cb::kAimPresets[preset].width;
+            cfg.hfov = cb::kAimPresets[preset].hfov;
+            changed = true;
+        }
+
+        if (FloatRow(layout, "Horizontal FOV", "Hfov", 204, cfg.hfov, 60.0f, 120.0f, "%.1f°"))
+            changed = true;
+        if (SliderRow(layout, "Smoothing", "Smooth", 244, cfg.aim_smoothing, 0, 100, "%d"))
+            changed = true;
+        if (SliderRow(layout, "Max step", "MaxStep", 284, cfg.aim_max_step, 1, 500, "%d ct"))
+            changed = true;
+        if (SliderRow(layout, "Segments", "Segments", 324, cfg.aim_segments, 0, 32, "%d"))
+            changed = true;
+
+        Section(layout, "FOV box (video pixels)", 374);
+        if (StepperRow(layout, "Width", "FovW", 416, cfg.fov_w, 1, 720, "px")) changed = true;
+        if (StepperRow(layout, "Height", "FovH", 456, cfg.fov_h, 1, 720, "px")) changed = true;
+        if (SliderRow(layout, "Offset X", "OffX", 496, cfg.fov_off_x, -720, 720, "%d")) changed = true;
+        if (SliderRow(layout, "Offset Y", "OffY", 536, cfg.fov_off_y, -720, 720, "%d")) changed = true;
+
+        RowLabel(layout, "Shape", 576);
+        const char* shapes[] = { "Square", "Circle" };
+        int shape = cfg.fov_shape;
+        if (ComboField(layout, "Shape", 576, shape, shapes, 2)) {
+            cfg.fov_shape = shape;
+            changed = true;
+        }
+
+        if (changed) ctx.cfg->Update(cfg);
+    }
+
+    inline void RenderVideo(const Layout& layout, Context& ctx) {
+        auto& state = State();
+        cb::Config cfg = ctx.cfg->Snapshot();
+        bool changed = false;
+
+        Section(layout, "Video source", 82);
+
+        RowLabel(layout, "Source", 124);
+        const char* sources[] = { "Local screen", "UDP video" };
+        int source = cfg.source == 0 ? 0 : 1;
+        if (ComboField(layout, "Source", 124, source, sources, 2)) {
+            cfg.source = source;
+            changed = true;
+        }
+
+        if (!state.bind_ip_init) {
+            std::snprintf(state.bind_ip, sizeof(state.bind_ip), "%s", cfg.bind_ip.c_str());
+            state.bind_ip_init = true;
+        }
+        RowLabel(layout, "Bind IP", 164);
+        if (TextFieldRow(layout, "BindIp", 164, state.bind_ip, sizeof(state.bind_ip))) {
+            cfg.bind_ip = state.bind_ip;
+            changed = true;
+        }
+
+        if (SliderRow(layout, "Port", "Port", 204, cfg.port, 1, 65535, "%d")) changed = true;
+
+        RowLabel(layout, "Decode scale", 244);
+        const char* scales[] = { "1/8", "1/4", "1/2", "1/1" };
+        int scale = (std::max)(0, (std::min)(cfg.decode_scale, 3));
+        if (ComboField(layout, "Decode", 244, scale, scales, 4)) {
+            cfg.decode_scale = scale;
+            changed = true;
+        }
+        if (changed) ctx.cfg->Update(cfg);
+
+        ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(284)));
+        if (ImGui::Button("Apply", ImVec2(Px(110), Px(32)))) {
+            state.video_error.clear();
+            if (ctx.video) {
+                ctx.video->Stop();
+                if (cfg.source == 1) {
+                    ctx.video->SetDecodeScale(cfg.decode_scale);
+                    std::string error;
+                    if (!ctx.video->Start(cfg.bind_ip, cfg.port, &error)) state.video_error = error;
+                }
+            }
+        }
+        ImGui::SetCursorScreenPos(ImVec2(layout.left + Px(122), layout.origin.y + Px(284)));
+        if (ImGui::Button("Disconnect", ImVec2(Px(120), Px(32)))) {
+            if (ctx.video) ctx.video->Stop();
+            state.video_error.clear();
+        }
+
+        if (!state.video_error.empty()) {
+            ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(322)));
+            ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.45f, 1.0f), "%s", state.video_error.c_str());
+        } else if (ctx.video && ctx.video->Running()) {
+            ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(322)));
+            ImGui::TextColored(UITheme::kMuted, "Receiver running on %s:%d",
+                               cfg.bind_ip.c_str(), cfg.port);
+        } else {
+            ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(322)));
+            ImGui::TextColored(UITheme::kMuted, "Receiver stopped");
+        }
+
+        const VideoStats stats = ctx.video ? ctx.video->Stats() : VideoStats{};
+        FramePtr latest = ctx.video ? ctx.video->Latest() : nullptr;
+        const long long age = latest ? static_cast<long long>(NowMs() - latest->timestamp_ms) : -1;
+        ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(350)));
+        ImGui::TextColored(UITheme::kMuted, "FPS %d · dropped %llu · bad decode %llu · %dx%d",
+                           stats.fps, static_cast<unsigned long long>(stats.dropped),
+                           static_cast<unsigned long long>(stats.bad_decode), stats.width, stats.height);
+        ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(372)));
+        ImGui::TextColored(UITheme::kMuted, "Age %lld ms", age);
+
+        RenderPreview(ctx, layout, 400);
+    }
+
+    inline void RenderMakcu(const Layout& layout, Context& ctx) {
+        auto& state = State();
+        cb::Config cfg = ctx.cfg->Snapshot();
+        EnsurePorts(ctx);
+
+        Section(layout, "MAKCU serial", 82);
+
+        RowLabel(layout, "COM port", 124);
+        int port_index = 0;
+        for (size_t i = 0; i < state.ports.size(); ++i)
+            if (state.ports[i] == cfg.com_port) { port_index = static_cast<int>(i); break; }
+        if (ComboField(layout, "ComPort", 124, port_index, state.port_options.data(),
+                       static_cast<int>(state.port_options.size()))) {
+            cfg.com_port = state.ports[static_cast<size_t>(port_index)];
+            ctx.cfg->Update(cfg);
+        }
+
+        RowLabel(layout, "Baud rate", 164);
+        const char* bauds[] = { "4000000", "115200" };
+        int baud_index = cfg.baud == 115200 ? 1 : 0;
+        if (ComboField(layout, "Baud", 164, baud_index, bauds, 2)) {
+            cfg.baud = baud_index == 1 ? 115200 : 4000000;
+            ctx.cfg->Update(cfg);
+        }
+
+        ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(204)));
+        if (ImGui::Button("Connect", ImVec2(Px(110), Px(32)))) {
+            if (ctx.makcu) {
+                std::string error;
+                if (ctx.makcu->Connect(cfg.com_port, cfg.baud, &error))
+                    state.makcu_status = "Connected: " + ctx.makcu->Version();
+                else
+                    state.makcu_status = "Connect failed: " + error;
+            }
+        }
+        ImGui::SetCursorScreenPos(ImVec2(layout.left + Px(122), layout.origin.y + Px(204)));
+        if (ImGui::Button("Disconnect", ImVec2(Px(120), Px(32)))) {
+            if (ctx.makcu) ctx.makcu->Disconnect();
+            state.makcu_status = "Disconnected";
+        }
+
+        ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(246)));
+        if (ctx.makcu && ctx.makcu->Connected())
+            ImGui::TextColored(UITheme::kMuted, "%s", state.makcu_status.c_str());
+        else
+            ImGui::TextColored(UITheme::kMuted, "%s", state.makcu_status.empty()
+                                                          ? "Disconnected"
+                                                          : state.makcu_status.c_str());
+
+        const uint8_t mask = ctx.makcu && ctx.makcu->Connected() ? ctx.makcu->Buttons() : 0;
+        ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(286)));
+        ImGui::TextUnformatted("Buttons");
+        for (int i = 0; i < 5; ++i) {
+            const bool down = ((mask >> i) & 1u) != 0;
+            ImVec2 pos(layout.control + Px(static_cast<float>(i) * 62.0f), layout.origin.y + Px(280));
+            ImGui::GetWindowDrawList()->AddRectFilled(pos, ImVec2(pos.x + Px(54), pos.y + Px(28)),
+                                                      down ? ImGui::GetColorU32(UITheme::kAccent)
+                                                           : IM_COL32(24, 24, 36, 255), Px(5));
+            char label[8];
+            std::snprintf(label, sizeof(label), "MB%d", i + 1);
+            ImVec2 text_size = ImGui::CalcTextSize(label);
+            ImGui::GetWindowDrawList()->AddText(
+                ImVec2(pos.x + (Px(54) - text_size.x) * 0.5f, pos.y + Px(6)),
+                ImGui::GetColorU32(down ? ImVec4(1, 1, 1, 1) : UITheme::kMuted), label);
+        }
+
+        ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(330)));
+        if (ImGui::Button("Test move", ImVec2(Px(110), Px(32)))) {
+            if (ctx.makcu) ctx.makcu->Send(cb::makcu::CmdMove(50, 0));
+        }
+        ImGui::SetCursorScreenPos(ImVec2(layout.left + Px(122), layout.origin.y + Px(330)));
+        if (ImGui::Button("Test click", ImVec2(Px(110), Px(32)))) {
+            if (ctx.makcu) ctx.makcu->Send(cb::makcu::CmdClick(1, 1, 30));
+        }
+
+        ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(380)));
+        ImGui::TextColored(UITheme::kMuted, "%s",
+                           ctx.makcu && ctx.makcu->Connected()
+                               ? "USB2 = COM to this PC, USB3 = mouse to the game PC."
+                               : "Connect the MAKCU: aim, trigger and binds depend on it.");
+    }
+
+    inline void BindRow(const Layout& layout, const char* label, int which, const cb::Bind& bind,
+                        float y, Context& ctx) {
+        auto& state = State();
+        RowLabel(layout, label, y);
+        ImGui::PushID(which);
+
+        const bool listening = state.binding == which;
+        const std::string text = listening ? "Press mouse/key..." : BindText(bind);
+        ImGui::SetCursorScreenPos(ImVec2(layout.control, layout.origin.y + Px(y)));
+        if (ImGui::Button((text + "###capture").c_str(), ImVec2(Px(230), Px(32)))) {
+            state.binding = which;
+            state.capture_prev_mask = (ctx.makcu && ctx.makcu->Connected()) ? ctx.makcu->Buttons() : 0;
+            state.capture_started_ms = NowMs();
+        }
+        if (listening)
             ImGui::GetWindowDrawList()->AddRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(),
-                ImGui::GetColorU32(UITheme::kAccent), Px(5));
+                                                ImGui::GetColorU32(UITheme::kAccent), Px(5));
+
+        int mode = bind.mode == 1 ? 1 : 0;
+        const char* modes[] = { "Hold", "Toggle" };
+        ImGui::SetCursorScreenPos(ImVec2(layout.control + Px(244), layout.origin.y + Px(y + 4)));
+        ImGui::SetNextItemWidth(Px(130));
+        if (ImGui::Combo("##mode", &mode, modes, 2)) {
+            ctx.cfg->Edit([which, mode](cb::Config& c) {
+                cb::Bind* b = which == 1 ? &c.aim_bind : (which == 2 ? &c.trigger_bind : &c.toggle_bind);
+                b->mode = mode;
+            });
         }
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Click, then press a keyboard or mouse button. Esc cancels.");
         ImGui::PopID();
     }
 
-    inline void Render(ColorBot& bot, bool& should_exit) {
-        auto& config = bot.GetConfig();
+    inline void RenderBinds(const Layout& layout, Context& ctx) {
         auto& state = State();
-        UpdateKeybind(config);
+        const cb::Config cfg = ctx.cfg->Snapshot();
+
+        Section(layout, "Binds", 82);
+        BindRow(layout, "Aim", 1, cfg.aim_bind, 130, ctx);
+        BindRow(layout, "Trigger", 2, cfg.trigger_bind, 188, ctx);
+        BindRow(layout, "Master toggle", 3, cfg.toggle_bind, 246, ctx);
+
+        ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(314)));
+        ImGui::TextColored(UITheme::kMuted, "%s",
+                           state.binding ? "Listening: press a mouse button or a key. Esc cancels."
+                                         : "Click Bind, then press the input you want to use.");
+
+        ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(344)));
+        ImGui::TextColored(UITheme::kMuted, "%s",
+                           "Mouse binds are read from the MAKCU stream and need it connected;");
+        ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(364)));
+        ImGui::TextColored(UITheme::kMuted, "%s",
+                           "keyboard binds are polled with km.isdown, falling back to local keys.");
+    }
+
+    inline void Render(Context& ctx, bool& should_exit) {
+        auto& state = State();
+        if (!ctx.cfg) return;
+
+        if (state.tab != state.last_tab) {
+            state.binding = 0;
+            state.pick_preset = -1;
+            state.last_tab = state.tab;
+        }
+
+        UpdateBindCapture(ctx);
+
         ImGui::SetNextWindowPos(ImVec2(0, 0));
         ImGui::SetNextWindowSize(ImGui::GetIO().DisplaySize);
         ImGui::Begin("CB Menu", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
@@ -335,73 +1079,44 @@ namespace UIRenderer {
         ImVec2 size = ImGui::GetWindowSize();
         auto* draw = ImGui::GetWindowDrawList();
         draw->AddRectFilled(origin, ImVec2(origin.x + Px(64), origin.y + size.y), IM_COL32(14, 14, 23, 255));
-        draw->AddLine(ImVec2(origin.x + Px(64), origin.y), ImVec2(origin.x + Px(64), origin.y + size.y), IM_COL32(23, 23, 34, 255));
+        draw->AddLine(ImVec2(origin.x + Px(64), origin.y), ImVec2(origin.x + Px(64), origin.y + size.y),
+                      IM_COL32(23, 23, 34, 255));
         draw->AddLine(ImVec2(origin.x + Px(64), origin.y + Px(58)),
-            ImVec2(origin.x + size.x, origin.y + Px(58)), IM_COL32(23, 23, 34, 255));
+                      ImVec2(origin.x + size.x, origin.y + Px(58)), IM_COL32(23, 23, 34, 255));
+
         ImGui::SetCursorScreenPos(ImVec2(origin.x + Px(21), origin.y + Px(20)));
         ImGui::PushFont(UITheme::heading_font);
         ImGui::TextColored(UITheme::kAccent, "CB");
         ImGui::PopFont();
-        TabButton("Main", 0, ImVec2(origin.x + Px(82), origin.y));
-        TabButton("Legit", 1, ImVec2(origin.x + Px(174), origin.y));
-        RailButton(0, ImVec2(origin.x + Px(10), origin.y + Px(80)));
-        RailButton(1, ImVec2(origin.x + Px(10), origin.y + Px(140)));
+
+        const char* tab_names[6] = { "Main", "Trigger", "Aim", "Video", "Makcu", "Binds" };
+        for (int i = 0; i < 6; ++i)
+            TabButton(tab_names[i], i, ImVec2(origin.x + Px(82 + static_cast<float>(i) * 92), origin.y));
+        for (int i = 0; i < 6; ++i)
+            RailButton(i, ImVec2(origin.x + Px(10), origin.y + Px(80 + static_cast<float>(i) * 56)),
+                       tab_names[i]);
 
         ImVec2 close(origin.x + size.x - Px(46), origin.y + Px(14));
         ImGui::SetCursorScreenPos(close);
         TransparentButtonColors();
         if (ImGui::Button("##Close", ImVec2(Px(28), Px(28)))) should_exit = true;
-        ImU32 closeColor = ImGui::GetColorU32(ImGui::IsItemHovered() ? UITheme::kText : UITheme::kMuted);
+        ImU32 close_color = ImGui::GetColorU32(ImGui::IsItemHovered() ? UITheme::kText : UITheme::kMuted);
         ImGui::PopStyleColor(3);
-        draw->AddLine(ImVec2(close.x + Px(10), close.y + Px(10)), ImVec2(close.x + Px(18), close.y + Px(18)), closeColor, Px(1.4f));
-        draw->AddLine(ImVec2(close.x + Px(18), close.y + Px(10)), ImVec2(close.x + Px(10), close.y + Px(18)), closeColor, Px(1.4f));
+        draw->AddLine(ImVec2(close.x + Px(10), close.y + Px(10)),
+                      ImVec2(close.x + Px(18), close.y + Px(18)), close_color, Px(1.4f));
+        draw->AddLine(ImVec2(close.x + Px(18), close.y + Px(10)),
+                      ImVec2(close.x + Px(10), close.y + Px(18)), close_color, Px(1.4f));
 
         Layout layout{ origin.x + Px(94), origin.x + Px(268), origin.x + size.x - Px(38), origin };
-        if (state.tab == 0) {
-            Section(layout, "Colorbot", 82);
-            bool enabled = config.enabled.load();
-            if (ToggleRow(layout, "Enable", "##Enable", 124, enabled)) config.enabled = enabled;
-
-            RowLabel(layout, "Target color", 168);
-            const char* colors[] = { "Purple" };
-            int color = 0;
-            ComboField(layout, "Color", 168, color, colors, 1, true);
-
-            Section(layout, "Keybinds", 238);
-            KeybindRow(layout, "Shoot", 280, 1, config.shoot_vkey.load());
-            KeybindRow(layout, "Toggle", 324, 2, config.toggle_vkey.load());
-            ImGui::SetCursorScreenPos(ImVec2(layout.left, origin.y + Px(379)));
-            ImGui::TextColored(UITheme::kMuted, "%s", state.binding ? "Press a key or mouse button. Esc cancels." : "Click a keybind to change it.");
-        } else {
-            state.binding = 0;
-            Section(layout, "Timing", 82);
-            int tolerance = config.tolerance.load();
-            if (SliderRow(layout, "Tolerance", "Tolerance", 124, tolerance, 0, 50, "%d")) config.tolerance = tolerance;
-            int cooldown = config.cooldown_ms.load();
-            if (SliderRow(layout, "Shot delay", "Cooldown", 164, cooldown, 1, 1000, "%d ms")) config.cooldown_ms = cooldown;
-            int minDelay = config.delay_min_ms.load();
-            int maxDelay = config.delay_max_ms.load();
-            if (SliderRow(layout, "Human min", "MinDelay", 204, minDelay, 1, 500, "%d ms")) {
-                config.delay_min_ms = minDelay;
-                if (minDelay > maxDelay) config.delay_max_ms = maxDelay = minDelay;
-            }
-            if (SliderRow(layout, "Human max", "MaxDelay", 244, maxDelay, 1, 500, "%d ms")) {
-                config.delay_max_ms = maxDelay;
-                if (maxDelay < minDelay) config.delay_min_ms = minDelay = maxDelay;
-            }
-            Section(layout, "Capture area", 304);
-            int width = config.capture_x.load();
-            int height = config.capture_y.load();
-            if (StepperRow(layout, "Width (X)", "CaptureX", 346, width)) config.capture_x = width;
-            if (StepperRow(layout, "Height (Y)", "CaptureY", 386, height)) config.capture_y = height;
-            bool showOverlay = config.show_capture_area.load();
-            if (ToggleRow(layout, "Show overlay", "##CaptureOverlay", 428, showOverlay)) config.show_capture_area = showOverlay;
-            if (showOverlay) {
-                ImGui::SetCursorScreenPos(ImVec2(layout.left, origin.y + Px(475)));
-                ImGui::TextColored(UITheme::kMuted, "%s", state.overlay_unavailable ?
-                    "Overlay could not be displayed." : "Outline follows X/Y at screen center.");
-            }
+        switch (state.tab) {
+        case 0: RenderMain(layout, ctx); break;
+        case 1: RenderTrigger(layout, ctx); break;
+        case 2: RenderAim(layout, ctx); break;
+        case 3: RenderVideo(layout, ctx); break;
+        case 4: RenderMakcu(layout, ctx); break;
+        default: RenderBinds(layout, ctx); break;
         }
+
         ImGui::SetCursorScreenPos(ImVec2(layout.left, origin.y + size.y - Px(30)));
         ImGui::TextColored(UITheme::kMuted, "Insert to hide menu");
         ImGui::End();

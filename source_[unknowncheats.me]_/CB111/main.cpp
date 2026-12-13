@@ -5,12 +5,16 @@
 #include "imgui/backends/imgui_impl_dx11.h"
 #include <d3d11.h>
 #include <chrono>
+#include <string>
 #include <thread>
 
-#include "colorbot.hpp"
 #include "capture_overlay.hpp"
-#include "ui_theme.hpp"
+#include "config.hpp"
+#include "engine.hpp"
+#include "makcu.hpp"
 #include "ui_main.hpp"
+#include "ui_theme.hpp"
+#include "video.hpp"
 
 // Data
 static ID3D11Device*            g_pd3dDevice = nullptr;
@@ -34,10 +38,10 @@ int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
                        nullptr, nullptr, L"CB_Menu", nullptr };
     if (!::RegisterClassExW(&wc)) return 1;
 
-    int window_width = static_cast<int>(630 * dpiScale);
-    int window_height = static_cast<int>(535 * dpiScale);
+    int window_width = static_cast<int>(800 * dpiScale);
+    int window_height = static_cast<int>(720 * dpiScale);
     HWND hwnd = ::CreateWindowExW(0, wc.lpszClassName, L"CB",
-                                   WS_POPUP, 100, 100, window_width, window_height,
+                                   WS_POPUP, 60, 60, window_width, window_height,
                                    nullptr, nullptr, wc.hInstance, nullptr);
 
     if (!CreateDeviceD3D(hwnd)) {
@@ -61,13 +65,40 @@ int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
     ImGui_ImplWin32_Init(hwnd);
     ImGui_ImplDX11_Init(g_pd3dDevice, g_pd3dDeviceContext);
 
-    ColorBot bot;
-    bot.Start();
-    CaptureOverlay captureOverlay;
+    // Configuration lives next to the executable as CB.ini.
+    char module_path[MAX_PATH] = {};
+    GetModuleFileNameA(nullptr, module_path, MAX_PATH);
+    std::string exe_dir(module_path);
+    const size_t slash = exe_dir.find_last_of("\\/");
+    exe_dir.resize(slash == std::string::npos ? exe_dir.size() : slash + 1);
+    const std::string ini_path = exe_dir + "CB.ini";
+
+    cb::Config initial = cb::DefaultConfig();
+    cb::ConfigLoad(ini_path.c_str(), initial);
+    cb::ConfigStore store(initial);
+
+    VideoReceiver video;
+    cb::MakcuDevice makcu;
+    Engine engine;
+    engine.Bind(&video, &makcu, &store);
+
+    {
+        const cb::Config config = store.Snapshot();
+        video.SetDecodeScale(config.decode_scale);
+        if (config.source == 1) {
+            std::string error;
+            if (!video.Start(config.bind_ip, config.port, &error))
+                UIRenderer::State().video_error = error;
+        }
+    }
+
+    engine.Start();
+    CaptureOverlay capture_overlay;
+
+    UIRenderer::Context ctx{ &store, &engine, &video, &makcu, g_pd3dDevice, g_pd3dDeviceContext };
 
     bool done = false;
-    bool lastToggleState = false;
-    bool lastInsertState = false;
+    bool last_insert_state = false;
     bool show_ui = true;
 
     while (!done) {
@@ -79,28 +110,23 @@ int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
         }
         if (done) break;
 
-        bool insertDown = (GetAsyncKeyState(VK_INSERT) & 0x8000);
-        if (!UIRenderer::IsCapturingKey() && insertDown && !lastInsertState) {
+        const bool insert_down = (GetAsyncKeyState(VK_INSERT) & 0x8000) != 0;
+        if (!UIRenderer::IsCapturingKey() && insert_down && !last_insert_state) {
             show_ui = !show_ui;
             ::ShowWindow(hwnd, show_ui ? SW_SHOW : SW_HIDE);
         }
-        lastInsertState = insertDown;
+        last_insert_state = insert_down;
 
-        int toggle_vkey = bot.GetConfig().toggle_vkey;
-        bool toggleDown = (GetAsyncKeyState(toggle_vkey) & 0x8000);
-        if (!UIRenderer::IsCapturingKey() && toggleDown && !lastToggleState) {
-            bot.GetConfig().enabled = !bot.GetConfig().enabled;
-        }
-        lastToggleState = toggleDown;
-
-        UIRenderer::State().overlay_unavailable = !captureOverlay.Update(bot.GetConfig());
+        const cb::Config config = store.Snapshot();
+        UIRenderer::State().overlay_unavailable =
+            !capture_overlay.Update(config.source == 0, config.fov_w, config.fov_h);
 
         if (show_ui) {
             ImGui_ImplDX11_NewFrame();
             ImGui_ImplWin32_NewFrame();
             ImGui::NewFrame();
 
-            UIRenderer::Render(bot, done);
+            UIRenderer::Render(ctx, done);
 
             ImGui::Render();
             const float clear_color_with_alpha[4] = { 0.f, 0.f, 0.f, 1.f };
@@ -114,7 +140,11 @@ int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
         }
     }
 
-    bot.Stop();
+    engine.Stop();
+    video.Stop();
+    makcu.Disconnect();
+    cb::ConfigSave(ini_path.c_str(), store.Snapshot());
+
     ImGui_ImplDX11_Shutdown();
     ImGui_ImplWin32_Shutdown();
     ImGui::DestroyContext();
@@ -190,9 +220,11 @@ LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         ScreenToClient(hWnd, &pt);
         RECT clientRect;
         GetClientRect(hWnd, &clientRect);
-        if (pt.y < UITheme::Px(58) &&
-            (pt.x < UITheme::Px(64) ||
-             (pt.x > UITheme::Px(280) && pt.x < clientRect.right - UITheme::Px(52))))
+        // Drag only on empty title areas: the six tabs own the rest of the bar.
+        const bool on_rail = pt.x < static_cast<LONG>(UITheme::Px(64));
+        const bool on_empty_bar = pt.x > static_cast<LONG>(UITheme::Px(652)) &&
+                                  pt.x < clientRect.right - static_cast<LONG>(UITheme::Px(52));
+        if (pt.y < static_cast<LONG>(UITheme::Px(58)) && (on_rail || on_empty_bar))
             return HTCAPTION;
         return HTCLIENT;
     }
