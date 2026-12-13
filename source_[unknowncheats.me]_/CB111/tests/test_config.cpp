@@ -2,12 +2,14 @@
 #include "test_util.hpp"
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 
 static const char* kPath = "test_cb.ini";
 
 void RunConfigTests() {
     cb::Config d = cb::DefaultConfig();
     CHECK(d.bind_ip == "0.0.0.0" && d.port == 1234 && d.baud == 4000000);
+    CHECK(d.decode_scale == 2);                     // documented 1/2 decode
     CHECK(d.colors[0].enabled && d.colors[1].enabled && d.colors[2].enabled);
     CHECK(d.aim_bind.kind == 1 && d.aim_bind.key == 2);
     CHECK(d.toggle_bind.mode == 1);
@@ -39,4 +41,31 @@ void RunConfigTests() {
     cb::Config next = store.Snapshot(); next.port = 6666;
     store.Update(next);
     CHECK(store.Snapshot().port == 6666);
+
+    {   // The UI commits a stale snapshot; the engine's toggle must survive.
+        cb::ConfigStore s(cb::DefaultConfig());
+        const cb::Config base = s.Snapshot();
+        s.Edit([](cb::Config& c) { c.enabled = true; });
+        cb::Config edited = base;                 // still enabled == false
+        edited.port = 4321;
+        s.UpdateDelta(base, edited);
+        const cb::Config after = s.Snapshot();
+        CHECK(after.enabled);                     // concurrent edit preserved
+        CHECK(after.port == 4321);                // UI edit applied
+    }
+
+    {   // Corrupt/hand-edited values are clamped, not accepted as-is.
+        std::ofstream bad_file("test_bad.ini");
+        bad_file << "mode=9\ndecode_scale=99\nport=70000\nsens=-1\nfov_w=-5\nmin_pixels=0\n"
+                    "source=7\nbaud=123\ncolor0=1,350,10,120,-5,0,200\n";
+        bad_file.close();
+        cb::Config bad;
+        CHECK(cb::ConfigLoad("test_bad.ini", bad));
+        CHECK(bad.mode == 2 && bad.decode_scale == 3 && bad.port == 65535);
+        CHECK(bad.sens >= 0.01f && bad.fov_w >= 1 && bad.min_pixels >= 1);
+        CHECK(bad.source <= 1 && (bad.baud == 115200 || bad.baud == 4000000));
+        CHECK(bad.colors[0].range.h_low <= bad.colors[0].range.h_high);
+        CHECK(bad.colors[0].range.s_high <= 100.0f && bad.colors[0].range.v_high <= 100.0f);
+        std::remove("test_bad.ini");
+    }
 }

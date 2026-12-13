@@ -9,6 +9,8 @@
 
 #include <windows.h>
 
+#include "valorant.hpp"
+
 namespace cb {
 namespace {
 
@@ -47,6 +49,81 @@ Config DefaultConfig() {
     c.colors[1] = ColorPreset{ true, kPresetYellow };
     c.colors[2] = ColorPreset{ true, kPresetYellow2 };
     return c;
+}
+
+namespace {
+
+int ClampInt(int value, int low, int high) { return value < low ? low : (value > high ? high : value); }
+float ClampFloat(float value, float low, float high) { return value < low ? low : (value > high ? high : value); }
+
+void SanitizeBind(Bind& bind) {
+    bind.mode = ClampInt(bind.mode, 0, 1);
+    bind.kind = ClampInt(bind.kind, 0, 2);
+    if (bind.kind == 0) bind.key = 0;
+    else if (bind.kind == 1) bind.key = ClampInt(bind.key, 1, 5);
+    else bind.key = ClampInt(bind.key, 1, 255);
+}
+
+void SanitizeRange(HsvRange& range) {
+    range.h_low = ClampFloat(range.h_low, 0.0f, 360.0f);
+    range.h_high = ClampFloat(range.h_high, 0.0f, 360.0f);
+    range.s_low = ClampFloat(range.s_low, 0.0f, 100.0f);
+    range.s_high = ClampFloat(range.s_high, 0.0f, 100.0f);
+    range.v_low = ClampFloat(range.v_low, 0.0f, 100.0f);
+    range.v_high = ClampFloat(range.v_high, 0.0f, 100.0f);
+    if (range.h_low > range.h_high) { const float t = range.h_low; range.h_low = range.h_high; range.h_high = t; }
+    if (range.s_low > range.s_high) { const float t = range.s_low; range.s_low = range.s_high; range.s_high = t; }
+    if (range.v_low > range.v_high) { const float t = range.v_low; range.v_low = range.v_high; range.v_high = t; }
+}
+
+bool SameBind(const Bind& a, const Bind& b) {
+    return a.kind == b.kind && a.key == b.key && a.mode == b.mode;
+}
+
+bool SameRange(const HsvRange& a, const HsvRange& b) {
+    return a.h_low == b.h_low && a.h_high == b.h_high && a.s_low == b.s_low &&
+           a.s_high == b.s_high && a.v_low == b.v_low && a.v_high == b.v_high;
+}
+
+bool SameColor(const ColorPreset& a, const ColorPreset& b) {
+    return a.enabled == b.enabled && SameRange(a.range, b.range);
+}
+
+} // namespace
+
+void SanitizeConfig(Config& c) {
+    c.mode = ClampInt(c.mode, 0, 2);
+    c.tolerance = ClampFloat(c.tolerance, 0.0f, 50.0f);
+    c.min_pixels = ClampInt(c.min_pixels, 1, 200);
+    for (ColorPreset& color : c.colors) SanitizeRange(color.range);
+
+    c.trigger_cooldown_ms = ClampInt(c.trigger_cooldown_ms, 1, 2000);
+    c.hold_ms = ClampInt(c.hold_ms, 1, 200);
+    c.hold_rand_ms = ClampInt(c.hold_rand_ms, 0, 100);
+    c.click_count = ClampInt(c.click_count, 1, 10);
+    c.weapon_preset = ClampInt(c.weapon_preset, 0, kWeaponCount - 1);
+
+    c.sens = ClampFloat(c.sens, 0.01f, 2.0f);
+    c.hfov = ClampFloat(c.hfov, 60.0f, 120.0f);
+    c.game_width = ClampInt(c.game_width, 320, 7680);
+    c.aim_smoothing = ClampInt(c.aim_smoothing, 0, 100);
+    c.aim_max_step = ClampInt(c.aim_max_step, 1, 1000);
+    c.aim_segments = ClampInt(c.aim_segments, 0, 32);
+
+    c.fov_w = ClampInt(c.fov_w, 1, 4096);
+    c.fov_h = ClampInt(c.fov_h, 1, 4096);
+    c.fov_off_x = ClampInt(c.fov_off_x, -4096, 4096);
+    c.fov_off_y = ClampInt(c.fov_off_y, -4096, 4096);
+    c.fov_shape = ClampInt(c.fov_shape, 0, 1);
+
+    c.port = ClampInt(c.port, 1, 65535);
+    c.decode_scale = ClampInt(c.decode_scale, 0, 3);
+    if (c.baud != 115200 && c.baud != 4000000) c.baud = 4000000;
+    c.source = ClampInt(c.source, 0, 1);
+
+    SanitizeBind(c.aim_bind);
+    SanitizeBind(c.trigger_bind);
+    SanitizeBind(c.toggle_bind);
 }
 
 bool ConfigLoad(const char* path, Config& out) {
@@ -99,6 +176,7 @@ bool ConfigLoad(const char* path, Config& out) {
         // Unknown keys are ignored on purpose (forward compatibility).
     }
 
+    SanitizeConfig(c);
     out = c;
     return true;
 }
@@ -164,6 +242,45 @@ Config ConfigStore::Snapshot() const {
 void ConfigStore::Update(const Config& next) {
     std::unique_lock<std::shared_mutex> lock(mu_);
     cfg_ = next;
+}
+
+void ConfigStore::UpdateDelta(const Config& base, const Config& next) {
+    std::unique_lock<std::shared_mutex> lock(mu_);
+
+#define CB_TAKE(field) if (!(next.field == base.field)) cfg_.field = next.field
+    CB_TAKE(enabled);
+    CB_TAKE(mode);
+    CB_TAKE(tolerance);
+    CB_TAKE(min_pixels);
+    CB_TAKE(trigger_cooldown_ms);
+    CB_TAKE(hold_ms);
+    CB_TAKE(hold_rand_ms);
+    CB_TAKE(click_count);
+    CB_TAKE(weapon_preset);
+    CB_TAKE(sens);
+    CB_TAKE(hfov);
+    CB_TAKE(game_width);
+    CB_TAKE(aim_smoothing);
+    CB_TAKE(aim_max_step);
+    CB_TAKE(aim_segments);
+    CB_TAKE(fov_w);
+    CB_TAKE(fov_h);
+    CB_TAKE(fov_off_x);
+    CB_TAKE(fov_off_y);
+    CB_TAKE(fov_shape);
+    CB_TAKE(bind_ip);
+    CB_TAKE(port);
+    CB_TAKE(decode_scale);
+    CB_TAKE(com_port);
+    CB_TAKE(baud);
+    CB_TAKE(source);
+#undef CB_TAKE
+
+    for (int i = 0; i < 3; ++i)
+        if (!SameColor(next.colors[i], base.colors[i])) cfg_.colors[i] = next.colors[i];
+    if (!SameBind(next.aim_bind, base.aim_bind)) cfg_.aim_bind = next.aim_bind;
+    if (!SameBind(next.trigger_bind, base.trigger_bind)) cfg_.trigger_bind = next.trigger_bind;
+    if (!SameBind(next.toggle_bind, base.toggle_bind)) cfg_.toggle_bind = next.toggle_bind;
 }
 
 void ConfigStore::Edit(const std::function<void(Config&)>& fn) {

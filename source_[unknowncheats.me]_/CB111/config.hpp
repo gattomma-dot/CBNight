@@ -51,7 +51,7 @@ struct Config {
     // Video
     std::string bind_ip = "0.0.0.0";
     int port = 1234;
-    int decode_scale = 1;         // 0..3 -> 1/8, 1/4, 1/2, 1/1
+    int decode_scale = 2;         // 0..3 -> 1/8, 1/4, 1/2, 1/1
 
     // MAKCU
     std::string com_port = "AUTO";
@@ -69,11 +69,19 @@ Config DefaultConfig();
 bool ConfigLoad(const char* path, Config& out);        // false when the file cannot be read
 bool ConfigSave(const char* path, const Config& in);   // atomic replace through a .tmp file
 
+// Clamps every field to the range the UI exposes. Applied to values loaded from
+// disk so a hand-edited CB.ini cannot silently disable detection.
+void SanitizeConfig(Config& c);
+
 class ConfigStore {
 public:
     explicit ConfigStore(const Config& initial);
     Config Snapshot() const;
     void Update(const Config& next);
+    // Applies only the fields that differ between base and next. The UI edits a
+    // snapshot and commits it this way, so a concurrent engine edit (for
+    // example the master-toggle bind) is not overwritten with stale values.
+    void UpdateDelta(const Config& base, const Config& next);
     void Edit(const std::function<void(Config&)>& fn);
 
 private:
