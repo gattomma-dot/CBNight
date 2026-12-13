@@ -14,7 +14,7 @@ public:
 
     HWND Window() const { return window_; }
 
-    bool Update(bool show, int width, int height) {
+    bool Update(bool show, int width, int height, int off_x = 0, int off_y = 0) {
         if (!show) {
             if (window_ && visible_) ShowWindow(window_, SW_HIDE);
             visible_ = false;
@@ -24,7 +24,7 @@ public:
         if (failed_ || !EnsureCreated()) { failed_ = true; return false; }
 
         RECT bounds = Bounds(GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN),
-                             width, height);
+                             width, height, off_x, off_y);
         HWND foreground = GetForegroundWindow();
         bool changed = !EqualRect(&bounds, &bounds_);
         if (changed || !visible_ || foreground != foreground_) {
@@ -41,13 +41,18 @@ public:
         return true;
     }
 
-    static RECT Bounds(int screen_width, int screen_height, int width, int height) {
+    static RECT Bounds(int screen_width, int screen_height, int width, int height,
+                       int off_x = 0, int off_y = 0) {
         if (width < 1) width = 1;
         if (height < 1) height = 1;
         if (width > screen_width) width = screen_width;
         if (height > screen_height) height = screen_height;
-        const int left = (screen_width - width) / 2;
-        const int top = (screen_height - height) / 2;
+        int left = (screen_width - width) / 2 + off_x;
+        int top = (screen_height - height) / 2 + off_y;
+        if (left < 0) left = 0;
+        if (top < 0) top = 0;
+        if (left > screen_width - width) left = screen_width - width;
+        if (top > screen_height - height) top = screen_height - height;
         return RECT{ left, top, left + width, top + height };
     }
 

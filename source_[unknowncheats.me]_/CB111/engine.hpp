@@ -17,7 +17,6 @@ class ScreenSource;
 struct BindState {
     bool aim_held = false;
     bool trigger_held = false;
-    bool toggle_pressed = false;
 };
 
 struct EngineOut {
@@ -31,6 +30,7 @@ struct EngineState {
     int cooldown_left_ms = 0;
     float residual_x = 0.0f;
     float residual_y = 0.0f;
+    uint32_t rng = 0x2545F491u;   // deterministic per-run cooldown jitter
 };
 
 // Pure decision core (engine_core.cpp): no Windows, sockets or serial, so the
@@ -62,7 +62,7 @@ public:
 
 private:
     void Loop();
-    void HandleFire(const cb::Config& cfg);
+    void HandleFire(const cb::Config& cfg, int64_t now_ms);
     void UpdateStats(int64_t now_ms, bool frame_seen, bool detected);
 
     VideoReceiver* video_ = nullptr;
@@ -77,6 +77,11 @@ private:
     std::atomic<bool> stop_{ false };
 
     EngineState state_;
+
+    // Injected left button: released from the loop, never by sleeping, so aim
+    // and detection keep running while a click is held.
+    bool holding_ = false;
+    int64_t release_at_ms_ = 0;
 
     mutable std::mutex stats_mu_;
     EngineStats stats_;

@@ -119,7 +119,8 @@ int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
 
         const cb::Config config = store.Snapshot();
         UIRenderer::State().overlay_unavailable =
-            !capture_overlay.Update(config.source == 0, config.fov_w, config.fov_h);
+            !capture_overlay.Update(config.source == 0, config.fov_w, config.fov_h,
+                                    config.fov_off_x, config.fov_off_y);
 
         if (show_ui) {
             ImGui_ImplDX11_NewFrame();

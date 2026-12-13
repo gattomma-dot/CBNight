@@ -39,7 +39,6 @@ namespace UIRenderer {
         int last_tab = 0;
         int binding = 0;                 // 1 aim, 2 trigger, 3 master; 0 idle
         bool wait_for_release = false;
-        int suppressed_key = 0;
         bool overlay_unavailable = false;
         int pick_preset = -1;            // preset index armed for the eyedropper
         uint8_t capture_prev_mask = 0;
@@ -54,7 +53,7 @@ namespace UIRenderer {
     };
 
     inline MenuState& State() { static MenuState state; return state; }
-    inline bool IsCapturingKey() { return State().binding != 0 || State().suppressed_key != 0; }
+    inline bool IsCapturingKey() { return State().binding != 0; }
 
     inline int64_t NowMs() {
         return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -662,7 +661,10 @@ namespace UIRenderer {
         if (GetAsyncKeyState(VK_ESCAPE) & 0x8000) { state.binding = 0; return; }
         if (ImGui::IsMouseDown(0)) return;   // ignore the click that armed capture
 
-        if (ctx.makcu && ctx.makcu->Connected()) {
+        // Mouse binds come from the MAKCU mask, but only during the first
+        // 500 ms: after that a late click near the menu must not be captured.
+        const bool mouse_window = NowMs() - state.capture_started_ms <= 500;
+        if (mouse_window && ctx.makcu && ctx.makcu->Connected()) {
             const uint8_t mask = ctx.makcu->Buttons();
             const uint8_t rising = static_cast<uint8_t>(mask & ~state.capture_prev_mask);
             state.capture_prev_mask = mask;
@@ -678,8 +680,10 @@ namespace UIRenderer {
         }
 
         // Local keyboard fallback (and the main path when the MAKCU is not up).
+        // Mouse VKs are skipped: those binds travel through the MAKCU mask.
         for (int key = 1; key < 256; ++key) {
             if (key == VK_ESCAPE) continue;
+            if (key >= VK_LBUTTON && key <= VK_XBUTTON2) continue;
             if (GetAsyncKeyState(key) & 0x8000) {
                 SetBind(ctx, state.binding, 2, key);
                 state.binding = 0;
@@ -714,6 +718,7 @@ namespace UIRenderer {
     inline void RenderMain(const Layout& layout, Context& ctx) {
         auto& state = State();
         cb::Config cfg = ctx.cfg->Snapshot();
+        const cb::Config base = cfg;   // snapshot before edits, for the delta commit
         bool changed = false;
 
         Section(layout, "Master", 82);
@@ -753,11 +758,12 @@ namespace UIRenderer {
                                ? "Eyedropper armed: click the preview on the Video tab."
                                : "All enabled colors are matched at once. Pick arms the eyedropper.");
 
-        if (changed) ctx.cfg->Update(cfg);
+        if (changed) ctx.cfg->UpdateDelta(base, cfg);
     }
 
     inline void RenderTrigger(const Layout& layout, Context& ctx) {
         cb::Config cfg = ctx.cfg->Snapshot();
+        const cb::Config base = cfg;   // snapshot before edits, for the delta commit
         bool changed = false;
 
         Section(layout, "Trigger", 82);
@@ -795,11 +801,12 @@ namespace UIRenderer {
                                ? "Click is injected by the MAKCU on PC1."
                                : "MAKCU disconnected: no click can be injected.");
 
-        if (changed) ctx.cfg->Update(cfg);
+        if (changed) ctx.cfg->UpdateDelta(base, cfg);
     }
 
     inline void RenderAim(const Layout& layout, Context& ctx) {
         cb::Config cfg = ctx.cfg->Snapshot();
+        const cb::Config base = cfg;   // snapshot before edits, for the delta commit
         bool changed = false;
 
         Section(layout, "Aim", 82);
@@ -841,12 +848,13 @@ namespace UIRenderer {
             changed = true;
         }
 
-        if (changed) ctx.cfg->Update(cfg);
+        if (changed) ctx.cfg->UpdateDelta(base, cfg);
     }
 
     inline void RenderVideo(const Layout& layout, Context& ctx) {
         auto& state = State();
         cb::Config cfg = ctx.cfg->Snapshot();
+        const cb::Config base = cfg;   // snapshot before edits, for the delta commit
         bool changed = false;
 
         Section(layout, "Video source", 82);
@@ -878,7 +886,7 @@ namespace UIRenderer {
             cfg.decode_scale = scale;
             changed = true;
         }
-        if (changed) ctx.cfg->Update(cfg);
+        if (changed) ctx.cfg->UpdateDelta(base, cfg);
 
         ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(284)));
         if (ImGui::Button("Apply", ImVec2(Px(110), Px(32)))) {
@@ -919,8 +927,14 @@ namespace UIRenderer {
                            static_cast<unsigned long long>(stats.bad_decode), stats.width, stats.height);
         ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(372)));
         ImGui::TextColored(UITheme::kMuted, "Age %lld ms", age);
+        const bool overlay_missing = cfg.source == 0 && state.overlay_unavailable;
+        if (overlay_missing) {
+            ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(392)));
+            ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.45f, 1.0f),
+                               "FOV outline unavailable: screen-capture exclusion was refused.");
+        }
 
-        RenderPreview(ctx, layout, 400);
+        RenderPreview(ctx, layout, overlay_missing ? 416.0f : 400.0f);
     }
 
     inline void RenderMakcu(const Layout& layout, Context& ctx) {
@@ -936,16 +950,16 @@ namespace UIRenderer {
             if (state.ports[i] == cfg.com_port) { port_index = static_cast<int>(i); break; }
         if (ComboField(layout, "ComPort", 124, port_index, state.port_options.data(),
                        static_cast<int>(state.port_options.size()))) {
-            cfg.com_port = state.ports[static_cast<size_t>(port_index)];
-            ctx.cfg->Update(cfg);
+            const std::string chosen = state.ports[static_cast<size_t>(port_index)];
+            ctx.cfg->Edit([chosen](cb::Config& c) { c.com_port = chosen; });
         }
 
         RowLabel(layout, "Baud rate", 164);
         const char* bauds[] = { "4000000", "115200" };
         int baud_index = cfg.baud == 115200 ? 1 : 0;
         if (ComboField(layout, "Baud", 164, baud_index, bauds, 2)) {
-            cfg.baud = baud_index == 1 ? 115200 : 4000000;
-            ctx.cfg->Update(cfg);
+            const int chosen = baud_index == 1 ? 115200 : 4000000;
+            ctx.cfg->Edit([chosen](cb::Config& c) { c.baud = chosen; });
         }
 
         ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(204)));
@@ -965,12 +979,14 @@ namespace UIRenderer {
         }
 
         ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(246)));
-        if (ctx.makcu && ctx.makcu->Connected())
+        if (ctx.makcu && ctx.makcu->Connected()) {
             ImGui::TextColored(UITheme::kMuted, "%s", state.makcu_status.c_str());
-        else
-            ImGui::TextColored(UITheme::kMuted, "%s", state.makcu_status.empty()
-                                                          ? "Disconnected"
-                                                          : state.makcu_status.c_str());
+        } else {
+            // A stale "Connected: ..." must never outlive the link.
+            const bool failed = state.makcu_status.rfind("Connect failed", 0) == 0;
+            ImGui::TextColored(UITheme::kMuted, "%s",
+                               failed ? state.makcu_status.c_str() : "Disconnected");
+        }
 
         const uint8_t mask = ctx.makcu && ctx.makcu->Connected() ? ctx.makcu->Buttons() : 0;
         ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(286)));

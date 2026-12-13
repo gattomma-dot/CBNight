@@ -98,7 +98,9 @@ private:
 
 Engine::Engine()
     : binds_(std::make_unique<BindTracker>()),
-      screen_(std::make_unique<ScreenSource>()) {}
+      screen_(std::make_unique<ScreenSource>()) {
+    std::srand(static_cast<unsigned>(GetTickCount64()));
+}
 
 Engine::~Engine() {
     Stop();
@@ -142,6 +144,12 @@ void Engine::Loop() {
         const int64_t now = NowMs();
         const int delta = static_cast<int>(now - prev_ms);
         prev_ms = now;
+
+        // Release a held injected click on schedule; never sleep in the loop.
+        if (holding_ && now >= release_at_ms_) {
+            if (makcu_) makcu_->Send(cb::makcu::CmdButton(1, 0));
+            holding_ = false;
+        }
 
         if (!cfg_store_) {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -210,7 +218,7 @@ void Engine::Loop() {
 
         const bool link = makcu_ && makcu_->Connected();
         if (link && (out.fire || out.has_move)) {
-            if (out.fire) HandleFire(cfg);
+            if (out.fire && !holding_) HandleFire(cfg, now);
             if (out.has_move) {
                 makcu_->Send(cb::makcu::CmdMove(out.move_dx, out.move_dy, cfg.aim_segments));
             }
@@ -222,17 +230,21 @@ void Engine::Loop() {
 
         if (!new_frame) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
+
+    // Never leave the injected button held if the thread stops mid-click.
+    if (holding_) {
+        if (makcu_) makcu_->Send(cb::makcu::CmdButton(1, 0));
+        holding_ = false;
+    }
 }
 
-void Engine::HandleFire(const cb::Config& cfg) {
+void Engine::HandleFire(const cb::Config& cfg, int64_t now_ms) {
     if (!makcu_) return;
 
     if (cfg.click_count > 1) {
         makcu_->Send(cb::makcu::CmdClick(1, cfg.click_count, cfg.hold_ms));
         return;
     }
-
-    makcu_->Send(cb::makcu::CmdButton(1, 1));
 
     int hold = cfg.hold_ms;
     if (cfg.hold_rand_ms > 0) {
@@ -241,8 +253,9 @@ void Engine::HandleFire(const cb::Config& cfg) {
     }
     if (hold < 1) hold = 1;
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(hold));
-    makcu_->Send(cb::makcu::CmdButton(1, 0));
+    if (!makcu_->Send(cb::makcu::CmdButton(1, 1))) return;
+    holding_ = true;
+    release_at_ms_ = now_ms + hold;
 }
 
 void Engine::UpdateStats(int64_t now_ms, bool frame_seen, bool detected) {

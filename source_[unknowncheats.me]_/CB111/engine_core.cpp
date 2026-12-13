@@ -17,10 +17,18 @@ EngineOut Decide(const cb::Config& cfg, const Detection& det, const BindState& b
 
     if (!cfg.enabled || !det.found) return out;
 
-    // Trigger: mode 1 is aim-only.
+    // Trigger: mode 1 is aim-only. The cooldown gets the same bounded jitter as
+    // the hold so the cadence is not perfectly periodic.
     if (cfg.mode != 1 && binds.trigger_held && st.cooldown_left_ms <= 0) {
         out.fire = true;
-        st.cooldown_left_ms = cfg.trigger_cooldown_ms;
+        int cooldown = cfg.trigger_cooldown_ms;
+        if (cfg.hold_rand_ms > 0) {
+            st.rng = st.rng * 1664525u + 1013904223u;
+            const int span = cfg.hold_rand_ms;
+            cooldown += static_cast<int>(st.rng % static_cast<uint32_t>(span + 1)) - span / 2;
+            if (cooldown < 1) cooldown = 1;
+        }
+        st.cooldown_left_ms = cooldown;
     }
 
     // Aim: mode 0 is trigger-only.

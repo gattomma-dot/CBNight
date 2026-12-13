@@ -288,7 +288,7 @@ void VideoReceiver::DecodeLoop() {
         }
 
         auto frame = std::make_shared<Frame>();
-        if (!DecodeJpeg(factory.Get(), jpeg, DivisorForScale(decode_scale_), *frame)) {
+        if (!DecodeJpeg(factory.Get(), jpeg, DivisorForScale(decode_scale_.load()), *frame)) {
             AddBadDecode();
             continue;
         }

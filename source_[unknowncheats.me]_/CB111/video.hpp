@@ -37,7 +37,7 @@ public:
     void Stop();
 
     // decode_scale: 0 -> 1/8, 1 -> 1/4, 2 -> 1/2, 3 -> 1/1.
-    void SetDecodeScale(int scale) { decode_scale_ = scale; }
+    void SetDecodeScale(int scale) { decode_scale_.store(scale); }
 
     FramePtr Latest() const;
     VideoStats Stats() const;
@@ -57,7 +57,7 @@ private:
     std::atomic<std::uintptr_t> socket_{ kInvalidSocket };
     std::thread recv_thread_;
     std::thread decode_thread_;
-    int decode_scale_ = 1;
+    std::atomic<int> decode_scale_{ 2 };
 
     // Single-slot handoff between the receive and decode threads.
     std::mutex pending_mu_;
