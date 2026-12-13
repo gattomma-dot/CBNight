@@ -37,13 +37,15 @@ public:
 
     static std::vector<std::string> EnumeratePorts();
 
+    void* Handle() const { return handle_.load(); }
+
 private:
     bool TryOpenAt(const std::string& port, int baud, std::string* version);
     void ReaderLoop();
     bool WriteRaw(const std::string& data);
     void HandleLine(const std::string& line);
 
-    void* handle_ = nullptr;            // HANDLE, kept opaque in this header
+    std::atomic<void*> handle_{ nullptr };   // HANDLE, kept opaque in this header
     std::atomic<bool> connected_{ false };
     std::atomic<bool> stop_{ false };
     std::thread reader_;
@@ -55,10 +57,11 @@ private:
     makcu::ButtonMaskParser parser_;
     uint8_t buttons_ = 0;
 
-    // isdown replies: the protocol replies "km.isdown(1)" without echoing the
-    // key, so only one synchronous query may be in flight.
+    // isdown replies: the protocol answers with a bare result, so only one query
+    // may be in flight and a timed-out reply must be drained before the next.
     mutable std::mutex isdown_mu_;
     std::condition_variable isdown_cv_;
+    makcu::IsDownGate isdown_gate_;
     bool isdown_valid_ = false;
     bool isdown_value_ = false;
     std::string line_buf_;

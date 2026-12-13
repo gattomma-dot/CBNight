@@ -80,6 +80,11 @@ inline std::string CmdVersion() {
 
 // Accepts both bare mask bytes and "km.<mask>\r\n" frames, ignoring ASCII echo
 // text so a noisy device cannot desynchronise the button state.
+//
+// The framed form (km.buttons mode 1/2) is what Connect() enables and the only
+// unambiguous one: a bare 0x0A/0x0D mask byte cannot be told apart from a line
+// terminator, so bare-mode input is accepted only for values below 0x20 other
+// than CR/LF. Masks 0x0A/0x0D are handled correctly inside frames.
 class ButtonMaskParser {
 public:
     static constexpr size_t kMaxQueued = 4;
@@ -131,7 +136,14 @@ private:
 
             const uint8_t b = buf_[pos];
             if (b == 0x0D || b == 0x0A) { ++pos; continue; }
-            if (b >= 0x20) { ++pos; continue; }             // printable echo noise
+            if (b >= 0x20) {
+                // Keep a "k"/"km" that may be the start of a prefix split
+                // across reads instead of discarding it as echo text.
+                if (b == 'k' && (pos + 1 == size || (pos + 2 == size && buf_[pos + 1] == 'm')))
+                    break;
+                ++pos;
+                continue;
+            }
             if (pos + 1 == size) {                          // bare mask at end of read
                 PushMask(b);
                 ++pos;
@@ -162,14 +174,66 @@ private:
 
 inline bool ParseIsDownReply(const std::string& line, bool* out) {
     if (!out) return false;
-    const size_t at = line.find("km.isdown(");
-    if (at == std::string::npos) return false;
-    const size_t digit = at + 10;
-    if (digit >= line.size()) return false;
-    if (line[digit] == '1') { *out = true; return true; }
-    if (line[digit] == '0') { *out = false; return true; }
+
+    // Callers may hand over a whole read (reply + ">>> " prompt), so look at the
+    // first line only, trimming spaces and a trailing CR.
+    const size_t eol = line.find_first_of("\r\n");
+    std::string text = (eol == std::string::npos) ? line : line.substr(0, eol);
+    size_t begin = 0, end = text.size();
+    while (begin < end && (text[begin] == ' ' || text[begin] == '\t')) ++begin;
+    while (end > begin && (text[end - 1] == ' ' || text[end - 1] == '\t')) --end;
+    text = text.substr(begin, end - begin);
+
+    // Framed legacy reply: "km.isdown(1)". The command echo "km.isdown(\"a\")"
+    // must not match.
+    const size_t at = text.find("km.isdown(");
+    if (at != std::string::npos) {
+        const size_t digit = at + 10;
+        if (digit < text.size() && text[digit] == '1') { *out = true; return true; }
+        if (digit < text.size() && text[digit] == '0') { *out = false; return true; }
+        return false;
+    }
+
+    // V4 with echo off (our configuration) answers a bare result line.
+    if (text == "1") { *out = true; return true; }
+    if (text == "0") { *out = false; return true; }
     return false;
 }
+
+// Attributes km.isdown replies to queries. Only one query is in flight at a
+// time; after a timeout the link is given one more timeout period to deliver
+// the late reply, which is then swallowed instead of answering the next query.
+class IsDownGate {
+public:
+    void OnSend(int64_t now_ms) {
+        waiting_ = true;
+        (void)now_ms;
+    }
+
+    bool Ready(int64_t now_ms) const { return now_ms >= drain_until_ms_; }
+
+    void OnTimeout(int64_t now_ms, int timeout_ms) {
+        waiting_ = false;
+        drain_until_ms_ = now_ms + (timeout_ms > 0 ? timeout_ms : 0);
+    }
+
+    // True when this reply answers the outstanding query.
+    bool Accept(bool value, bool* out) {
+        if (!waiting_) return false;
+        waiting_ = false;
+        if (out) *out = value;
+        return true;
+    }
+
+    void Reset() {
+        waiting_ = false;
+        drain_until_ms_ = 0;
+    }
+
+private:
+    bool waiting_ = false;
+    int64_t drain_until_ms_ = 0;
+};
 
 } // namespace makcu
 } // namespace cb

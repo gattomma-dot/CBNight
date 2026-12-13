@@ -11,6 +11,12 @@ namespace {
 
 constexpr DWORD kBufferBytes = 65536;
 
+int64_t NowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
 std::wstring DevicePath(const std::string& port) {
     std::wstring path = L"\\\\.\\";
     for (char ch : port) path.push_back(static_cast<wchar_t>(static_cast<unsigned char>(ch)));
@@ -107,7 +113,7 @@ bool MakcuDevice::TryOpenAt(const std::string& port, int baud, std::string* vers
     HANDLE h = OpenPort(port, baud);
     if (h == INVALID_HANDLE_VALUE) return false;
     if (!Handshake(h, version)) { CloseHandle(h); return false; }
-    handle_ = h;
+    handle_.store(h);
     port_name_ = port;
     return true;
 }
@@ -129,16 +135,19 @@ bool MakcuDevice::Connect(const std::string& port, int baud, std::string* error)
     if (requested != 115200) bauds.push_back(115200);   // firmware/OS fallback
 
     std::string version;
+    std::string tried;
     bool opened = false;
     for (const std::string& candidate : candidates) {
         for (int rate : bauds) {
             version.clear();
             if (TryOpenAt(candidate, rate, &version)) { opened = true; break; }
+            if (!tried.empty()) tried += ", ";
+            tried += candidate + "@" + std::to_string(rate);
         }
         if (opened) break;
     }
     if (!opened) {
-        if (error) *error = "MAKCU handshake failed on " + candidates.front();
+        if (error) *error = "MAKCU handshake failed (" + tried + ")";
         return false;
     }
 
@@ -160,25 +169,30 @@ bool MakcuDevice::Connect(const std::string& port, int baud, std::string* error)
 }
 
 void MakcuDevice::Disconnect() {
-    if (!handle_) {
-        connected_ = false;
-        return;
-    }
-
+    // Stop new traffic first: Send()/QueryIsDown() check this flag before
+    // touching the handle, so no write can enter while it is being closed.
+    connected_.store(false);
     stop_ = true;
-    CancelIoEx(static_cast<HANDLE>(handle_), nullptr);
+
+    HANDLE h = static_cast<HANDLE>(handle_.load());
+    if (h) CancelIoEx(h, nullptr);
     if (reader_.joinable()) reader_.join();
 
-    // Best effort: never leave the injected left button held down.
-    const std::string release = makcu::CmdButton(1, 0);
-    DWORD written = 0;
-    WriteFile(static_cast<HANDLE>(handle_), release.data(),
-              static_cast<DWORD>(release.size()), &written, nullptr);
-
-    CloseHandle(static_cast<HANDLE>(handle_));
-    handle_ = nullptr;
+    {
+        // Closing under write_mu_ serialises with any write that passed the
+        // connected_ check just before it was cleared.
+        std::lock_guard<std::mutex> lock(write_mu_);
+        h = static_cast<HANDLE>(handle_.load());
+        if (h) {
+            // Best effort: never leave the injected left button held down.
+            const std::string release = makcu::CmdButton(1, 0);
+            DWORD written = 0;
+            WriteFile(h, release.data(), static_cast<DWORD>(release.size()), &written, nullptr);
+            CloseHandle(h);
+            handle_.store(nullptr);
+        }
+    }
     stop_ = false;
-    connected_ = false;
 
     {
         std::lock_guard<std::mutex> lock(buttons_mu_);
@@ -188,6 +202,7 @@ void MakcuDevice::Disconnect() {
     }
     {
         std::lock_guard<std::mutex> lock(isdown_mu_);
+        isdown_gate_.Reset();
         isdown_valid_ = false;
         isdown_value_ = false;
     }
@@ -202,7 +217,7 @@ void MakcuDevice::Disconnect() {
 void MakcuDevice::ReaderLoop() {
     uint8_t buf[1024];
     while (!stop_.load()) {
-        HANDLE h = static_cast<HANDLE>(handle_);
+        HANDLE h = static_cast<HANDLE>(handle_.load());
         if (!h) break;
 
         DWORD got = 0;
@@ -226,6 +241,25 @@ void MakcuDevice::ReaderLoop() {
             }
         }
     }
+
+    // Exiting without stop_ means the link died (unplug, I/O error): drop the
+    // session so the UI stops claiming "Connected" and no bind stays latched.
+    if (!stop_.load()) {
+        connected_.store(false);
+        {
+            std::lock_guard<std::mutex> lock(buttons_mu_);
+            parser_.Clear();
+            buttons_ = 0;
+            line_buf_.clear();
+        }
+        {
+            std::lock_guard<std::mutex> lock(isdown_mu_);
+            isdown_gate_.Reset();
+            isdown_valid_ = false;
+            isdown_value_ = false;
+        }
+        isdown_cv_.notify_all();
+    }
 }
 
 void MakcuDevice::HandleLine(const std::string& line) {
@@ -233,8 +267,7 @@ void MakcuDevice::HandleLine(const std::string& line) {
     if (!makcu::ParseIsDownReply(line, &down)) return;
     {
         std::lock_guard<std::mutex> lock(isdown_mu_);
-        isdown_value_ = down;
-        isdown_valid_ = true;
+        if (isdown_gate_.Accept(down, &isdown_value_)) isdown_valid_ = true;
     }
     isdown_cv_.notify_all();
 }
@@ -243,11 +276,21 @@ bool MakcuDevice::QueryIsDown(const char* key, int timeout_ms, bool* out) {
     if (!connected_.load() || !out) return false;
 
     std::unique_lock<std::mutex> lock(isdown_mu_);
+    const int64_t now = NowMs();
+    if (!isdown_gate_.Ready(now)) return false;   // still draining a late reply
+
     isdown_valid_ = false;
-    if (!WriteRaw(makcu::CmdIsDown(key))) return false;
+    isdown_gate_.OnSend(now);
+    if (!WriteRaw(makcu::CmdIsDown(key))) {
+        isdown_gate_.OnTimeout(now, timeout_ms);
+        return false;
+    }
 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-    if (!isdown_cv_.wait_until(lock, deadline, [this] { return isdown_valid_; })) return false;
+    if (!isdown_cv_.wait_until(lock, deadline, [this] { return isdown_valid_; })) {
+        isdown_gate_.OnTimeout(NowMs(), timeout_ms);
+        return false;
+    }
 
     *out = isdown_value_;
     return true;
@@ -255,7 +298,7 @@ bool MakcuDevice::QueryIsDown(const char* key, int timeout_ms, bool* out) {
 
 bool MakcuDevice::WriteRaw(const std::string& data) {
     std::lock_guard<std::mutex> lock(write_mu_);
-    HANDLE h = static_cast<HANDLE>(handle_);
+    HANDLE h = static_cast<HANDLE>(handle_.load());
     if (!h) return false;
     return WriteAll(h, data);
 }

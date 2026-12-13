@@ -140,7 +140,7 @@ private:
     }
 
     static constexpr int64_t kPollMs = 20;
-    static constexpr int kQueryTimeoutMs = 6;
+    static constexpr int kQueryTimeoutMs = 12;
 
     Slot aim_;
     Slot trigger_;

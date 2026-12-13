@@ -58,4 +58,43 @@ void RunMakcuProtoTests() {
     CHECK(cb::makcu::ParseIsDownReply("km.isdown(1)\r\n>>> ", &down) && down);
     CHECK(cb::makcu::ParseIsDownReply("km.isdown(0)\r\n>>> ", &down) && !down);
     CHECK(!cb::makcu::ParseIsDownReply("noise", &down));
+
+    {   // V4 with echo off answers a bare result line: "1\r\n>>>" or "0\r\n>>>".
+        bool d = false;
+        CHECK(cb::makcu::ParseIsDownReply("1\r\n>>> ", &d) && d);
+        CHECK(cb::makcu::ParseIsDownReply("0", &d) && !d);
+        CHECK(!cb::makcu::ParseIsDownReply("km.isdown(\"a\")\r\n", &d));   // command echo
+        CHECK(!cb::makcu::ParseIsDownReply("", &d));
+        CHECK(!cb::makcu::ParseIsDownReply(">>>", &d));
+    }
+    {   // Masks 0x0A / 0x0D are real states in the framed stream (mode 1/2).
+        cb::makcu::ButtonMaskParser p; uint8_t m = 0;
+        const uint8_t first[8] = { 'k', 'm', '.', 0x0A, 0x0D, 0x0A, 'k', 'm' };
+        p.Feed(first, 8);
+        CHECK(p.Pop(m) && m == 0x0A);
+        const uint8_t second[4] = { '.', 0x0D, 0x0D, 0x0A };
+        p.Feed(second, 4);
+        CHECK(p.Pop(m) && m == 0x0D);
+        CHECK(!p.Pop(m));
+    }
+    {   // Text replies must never turn their CR/LF into button masks.
+        cb::makcu::ButtonMaskParser p; uint8_t m = 0;
+        const char* text = "km.echo(0)\r\n1\r\n>>> ";
+        p.Feed(reinterpret_cast<const uint8_t*>(text), std::strlen(text));
+        CHECK(!p.Pop(m));
+    }
+    {   // isdown gate: one reply per query, a timed-out query drains its late reply.
+        cb::makcu::IsDownGate g; bool d = false;
+        CHECK(g.Ready(0));
+        g.OnSend(100);
+        CHECK(g.Accept(true, &d) && d);
+        CHECK(!g.Accept(false, &d));          // unsolicited extra reply ignored
+        g.OnSend(200);
+        g.OnTimeout(200, 12);
+        CHECK(!g.Ready(205));                 // drain window
+        CHECK(g.Ready(212));
+        CHECK(!g.Accept(false, &d));          // late reply consumed, not attributed
+        g.OnSend(220);
+        CHECK(g.Accept(true, &d) && d);       // next real reply is accepted
+    }
 }
