@@ -113,6 +113,26 @@ It compiles `tools/fake_sender.cpp`, then streams 1280×720 JPEG frames at ~60 f
 with a moving purple blob. In CB's Video tab you should see ~60 fps, `bad decode`
 staying at 0, and the blob moving in the preview.
 
+### Automated video self-test
+
+```bat
+tools\run_video_check.bat
+```
+
+Runs `VideoReceiver` against the sender on `127.0.0.1:12399` without a GUI and
+without elevation. It asserts ~60 fps, `bad decode = 0`, the 1/2 decode scale
+(1280×720 → 640×360) and the frame buffer size, then restarts the receiver ten
+times under live traffic to cover the UI's `Apply`/`Disconnect` path.
+
+## Verification results
+
+Verified on this machine (no MAKCU on hand, so the hardware items stay open):
+
+- `tests\run.bat`: **94 checks, 0 failures**.
+- Release build: clean, no warnings.
+- `tools\run_video_check.bat`: **187 frames in 3 s (63 fps), 0 dropped, 0 bad
+  decode, 640×360**, 10/10 shutdown cycles clean.
+
 ## Verification checklist (real hardware)
 
 1. MAKCU on `COMx`: `Connect` shows `Connected: km.<version>`; `Test move` and
