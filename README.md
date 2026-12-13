@@ -40,8 +40,10 @@ cmd /c "E:\Colorbot\source_[unknowncheats.me]_\CB111\tests\run.bat"
 ```
 
 Pure, Windows-free units are covered: HSV presets, JPEG datagram reassembly, config
-persistence, Valorant presets/aim math, the FOV detector, the MAKCU protocol and the
-aim/trigger decision core. The last run: **94 checks, 0 failures**.
+persistence and validation, Valorant presets/aim math, the FOV detector, the MAKCU
+protocol (framed masks including `0x0A`/`0x0D`, V4 result-only `km.isdown` replies,
+reply draining) and the aim/trigger decision core. The last run: **120 checks,
+0 failures**.
 
 ## Configuration
 
@@ -76,9 +78,17 @@ Open **Makcu**, pick the COM port (`AUTO` probes every enumerated port) and
 line shows `Connected: <version>`; `Test move` / `Test click` act on PC1.
 
 - `MB1..MB5` light up live from the `km.buttons` mask stream.
-- `Buttons` binds come from that same stream, keyboard binds are polled with
-  `km.isdown` (falling back to local keys when the link is down).
-- On disconnect the injected left button is always released.
+- The button stream must use the framed form (`km.` + mask + CRLF, `km.buttons(1,10)`,
+  mode 1/2 on V4 firmware). Bare-byte streams are accepted only for masks below
+  `0x20` other than CR/LF: a bare `0x0A`/`0x0D` is indistinguishable from a line
+  ending, and guessing would inject phantom buttons.
+- `Buttons` binds come from that same stream; keyboard binds are polled with
+  `km.isdown`, whose V4 reply is a bare `0`/`1`, falling back to local keys when the
+  link is down.
+- If the cable is pulled, the reader detects the failed read, drops the link (status
+  `Disconnected`, no latched binds) and the injected left button is released.
+- Disconnect and shutdown close the port under the writer lock, after any in-flight
+  move, so no command can be written to a recycled handle.
 
 ## UI tabs
 
@@ -128,10 +138,14 @@ times under live traffic to cover the UI's `Apply`/`Disconnect` path.
 
 Verified on this machine (no MAKCU on hand, so the hardware items stay open):
 
-- `tests\run.bat`: **94 checks, 0 failures**.
+- `tests\run.bat`: **120 checks, 0 failures**.
 - Release build: clean, no warnings.
 - `tools\run_video_check.bat`: **187 frames in 3 s (63 fps), 0 dropped, 0 bad
   decode, 640×360**, 10/10 shutdown cycles clean.
+
+Known limitation: the HSV ranges do not wrap around hue `0/360`, so an eyedropper
+pick within `tolerance` of red gets a truncated band. The Valorant presets (purple,
+two yellows) are far from the wrap and unaffected.
 
 ## Verification checklist (real hardware)
 
