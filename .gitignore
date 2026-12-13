@@ -1,0 +1,10 @@
+﻿*.zip
+**/x64/
+**/.vs/
+**/obj/
+*.user
+*.suo
+*.ipdb
+*.iobj
+tests/*.exe
+tests/*.obj
