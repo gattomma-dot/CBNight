@@ -1,0 +1,60 @@
+#include "engine.hpp"
+
+#include <algorithm>
+#include <cmath>
+
+#include "valorant.hpp"
+
+EngineOut Decide(const cb::Config& cfg, const Detection& det, const BindState& binds,
+                 int frame_w, int frame_h, EngineState& st, int delta_ms) {
+    EngineOut out;
+
+    // Cooldown ticks down even while no target is visible.
+    if (st.cooldown_left_ms > 0) {
+        st.cooldown_left_ms -= delta_ms;
+        if (st.cooldown_left_ms < 0) st.cooldown_left_ms = 0;
+    }
+
+    if (!cfg.enabled || !det.found) return out;
+
+    // Trigger: mode 1 is aim-only.
+    if (cfg.mode != 1 && binds.trigger_held && st.cooldown_left_ms <= 0) {
+        out.fire = true;
+        st.cooldown_left_ms = cfg.trigger_cooldown_ms;
+    }
+
+    // Aim: mode 0 is trigger-only.
+    if (cfg.mode != 0 && binds.aim_held && frame_w > 0 && frame_h > 0) {
+        const float scale = cb::VideoToGameScale(frame_w, cfg.game_width);
+        const float smoothing = 1.0f + static_cast<float>((std::max)(0, cfg.aim_smoothing)) / 100.0f;
+
+        const float dx_px = (det.cx - static_cast<float>(frame_w) * 0.5f) * scale / smoothing;
+        const float dy_px = (det.cy - static_cast<float>(frame_h) * 0.5f) * scale / smoothing;
+
+        const float raw_dx = cb::CountsForPixels(dx_px, cfg.sens, cfg.hfov, cfg.game_width);
+        const float raw_dy = cb::CountsForPixels(dy_px, cfg.sens, cfg.hfov, cfg.game_width);
+
+        // Accumulate fractional counts so slow aim is not rounded to zero.
+        const float acc_x = raw_dx + st.residual_x;
+        const float acc_y = raw_dy + st.residual_y;
+        int dx = static_cast<int>(std::lround(acc_x));
+        int dy = static_cast<int>(std::lround(acc_y));
+        st.residual_x = acc_x - static_cast<float>(dx);
+        st.residual_y = acc_y - static_cast<float>(dy);
+
+        // Clamp after conversion: aim_max_step is in mouse counts.
+        if (cfg.aim_max_step > 0) {
+            const int limit = cfg.aim_max_step;
+            if (dx > limit) { dx = limit; st.residual_x = 0.0f; }
+            else if (dx < -limit) { dx = -limit; st.residual_x = 0.0f; }
+            if (dy > limit) { dy = limit; st.residual_y = 0.0f; }
+            else if (dy < -limit) { dy = -limit; st.residual_y = 0.0f; }
+        }
+
+        out.move_dx = dx;
+        out.move_dy = dy;
+        out.has_move = (dx != 0 || dy != 0);
+    }
+
+    return out;
+}

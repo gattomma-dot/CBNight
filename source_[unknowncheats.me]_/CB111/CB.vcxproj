@@ -93,6 +93,8 @@
     <ClCompile Include="colorbot.cpp" />
     <ClCompile Include="config.cpp" />
     <ClCompile Include="detector.cpp" />
+    <ClCompile Include="engine.cpp" />
+    <ClCompile Include="engine_core.cpp" />
     <ClCompile Include="makcu.cpp" />
     <ClCompile Include="video.cpp" />
     <ClCompile Include="imgui\imgui.cpp" />
@@ -104,9 +106,11 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="colorbot.hpp" />
+    <ClInclude Include="bind_tracker.hpp" />
     <ClInclude Include="capture_overlay.hpp" />
     <ClInclude Include="config.hpp" />
     <ClInclude Include="detector.hpp" />
+    <ClInclude Include="engine.hpp" />
     <ClInclude Include="frame.hpp" />
     <ClInclude Include="hsv.hpp" />
     <ClInclude Include="makcu.hpp" />

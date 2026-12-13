@@ -1,5 +1,6 @@
 #pragma once
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -30,12 +31,17 @@ public:
     bool Send(const std::string& cmd);
     uint8_t Buttons() const;
 
+    // Synchronous km.isdown("key") query. Returns false on timeout: the caller
+    // then falls back to local input polling.
+    bool QueryIsDown(const char* key, int timeout_ms, bool* out);
+
     static std::vector<std::string> EnumeratePorts();
 
 private:
     bool TryOpenAt(const std::string& port, int baud, std::string* version);
     void ReaderLoop();
     bool WriteRaw(const std::string& data);
+    void HandleLine(const std::string& line);
 
     void* handle_ = nullptr;            // HANDLE, kept opaque in this header
     std::atomic<bool> connected_{ false };
@@ -48,6 +54,14 @@ private:
     std::string port_name_;
     makcu::ButtonMaskParser parser_;
     uint8_t buttons_ = 0;
+
+    // isdown replies: the protocol replies "km.isdown(1)" without echoing the
+    // key, so only one synchronous query may be in flight.
+    mutable std::mutex isdown_mu_;
+    std::condition_variable isdown_cv_;
+    bool isdown_valid_ = false;
+    bool isdown_value_ = false;
+    std::string line_buf_;
 };
 
 } // namespace cb

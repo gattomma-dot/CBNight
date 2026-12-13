@@ -1,4 +1,84 @@
+#include "../engine.hpp"
 #include "test_util.hpp"
 
+static Detection Det(float cx, float cy) {
+    Detection d;
+    d.found = true;
+    d.cx = cx;
+    d.cy = cy;
+    d.pixels = 40;
+    return d;
+}
+
 void RunEngineTests() {
+    cb::Config cfg = cb::DefaultConfig();
+    cfg.mode = 2;
+    cfg.enabled = true;
+    cfg.aim_max_step = 1000;
+    cfg.aim_smoothing = 35;
+
+    {   // no target -> nothing
+        EngineState st; BindState b{true, true, false};
+        EngineOut o = Decide(cfg, Detection{}, b, 1920, 1080, st, 16);
+        CHECK(!o.fire && !o.has_move);
+    }
+    {   // trigger held, target found, cooldown free -> fires and resets cooldown
+        EngineState st; BindState b{false, true, false};
+        EngineOut o = Decide(cfg, Det(960, 540), b, 1920, 1080, st, 16);
+        CHECK(o.fire);
+        CHECK(st.cooldown_left_ms == cfg.trigger_cooldown_ms);
+    }
+    {   // cooldown blocks the second shot
+        EngineState st; BindState b{false, true, false};
+        Decide(cfg, Det(960, 540), b, 1920, 1080, st, 16);
+        EngineOut o = Decide(cfg, Det(960, 540), b, 1920, 1080, st, 16);
+        CHECK(!o.fire);
+    }
+    {   // trigger not held -> no fire, but aim still moves
+        EngineState st; BindState b{true, false, false};
+        EngineOut o = Decide(cfg, Det(1060, 540), b, 1920, 1080, st, 16);
+        CHECK(!o.fire && o.has_move && o.move_dx > 0);
+    }
+    {   // aim not held -> no movement
+        EngineState st; BindState b{false, true, false};
+        EngineOut o = Decide(cfg, Det(1060, 540), b, 1920, 1080, st, 16);
+        CHECK(!o.has_move);
+    }
+    {   // max step clamps the converted movement (counts)
+        cb::Config c = cfg; c.aim_max_step = 5;
+        EngineState st; BindState b{true, false, false};
+        EngineOut o = Decide(c, Det(1500, 540), b, 1920, 1080, st, 16);
+        CHECK(o.has_move && o.move_dx <= 5 && o.move_dx >= 1);
+    }
+    {   // sens scaling: lower sens -> larger counts for the same pixel delta
+        cb::Config slow = cfg; slow.sens = 0.2f;
+        EngineState a, b2; BindState b{true, false, false};
+        int fast = Decide(cfg, Det(1100, 540), b, 1920, 1080, a, 16).move_dx;
+        int slowdx = Decide(slow, Det(1100, 540), b, 1920, 1080, b2, 16).move_dx;
+        CHECK(slowdx > fast);
+    }
+    {   // video smaller than the game: delta must be scaled up
+        EngineState st; BindState b{true, false, false};
+        int at1080 = Decide(cfg, Det(1100, 540), b, 1920, 1080, st, 16).move_dx;
+        EngineState st2;
+        int at720 = Decide(cfg, Det(1100, 340), b, 1280, 720, st2, 16).move_dx;
+        CHECK(at720 > at1080);
+    }
+    {   // disabled config never fires or moves
+        cb::Config off = cfg; off.enabled = false;
+        EngineState st; BindState b{true, true, false};
+        EngineOut o = Decide(off, Det(1100, 540), b, 1920, 1080, st, 16);
+        CHECK(!o.fire && !o.has_move);
+    }
+    {   // trigger-only mode ignores aim, aim-only ignores trigger
+        cb::Config trig = cfg; trig.mode = 0;
+        EngineState s1; BindState b{true, true, false};
+        EngineOut o1 = Decide(trig, Det(1100, 540), b, 1920, 1080, s1, 16);
+        CHECK(o1.fire && !o1.has_move);
+
+        cb::Config aim = cfg; aim.mode = 1;
+        EngineState s2;
+        EngineOut o2 = Decide(aim, Det(1100, 540), b, 1920, 1080, s2, 16);
+        CHECK(!o2.fire && o2.has_move);
+    }
 }

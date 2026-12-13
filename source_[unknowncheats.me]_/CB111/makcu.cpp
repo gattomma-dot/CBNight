@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 
 #include <windows.h>
 
@@ -183,7 +184,14 @@ void MakcuDevice::Disconnect() {
         std::lock_guard<std::mutex> lock(buttons_mu_);
         parser_.Clear();
         buttons_ = 0;
+        line_buf_.clear();
     }
+    {
+        std::lock_guard<std::mutex> lock(isdown_mu_);
+        isdown_valid_ = false;
+        isdown_value_ = false;
+    }
+    isdown_cv_.notify_all();
     {
         std::lock_guard<std::mutex> lock(version_mu_);
         version_.clear();
@@ -201,11 +209,48 @@ void MakcuDevice::ReaderLoop() {
         if (!ReadFile(h, buf, sizeof(buf), &got, nullptr)) break;
         if (got == 0) continue;
 
-        std::lock_guard<std::mutex> lock(buttons_mu_);
-        parser_.Feed(buf, got);
-        uint8_t mask = 0;
-        while (parser_.Pop(mask)) buttons_ = mask;
+        {
+            std::lock_guard<std::mutex> lock(buttons_mu_);
+            parser_.Feed(buf, got);
+            uint8_t mask = 0;
+            while (parser_.Pop(mask)) buttons_ = mask;
+
+            for (DWORD i = 0; i < got; ++i) {
+                const char ch = static_cast<char>(buf[i]);
+                if (ch == '\n') {
+                    HandleLine(line_buf_);
+                    line_buf_.clear();
+                } else if (ch != '\r') {
+                    if (line_buf_.size() < 256) line_buf_.push_back(ch);
+                }
+            }
+        }
     }
+}
+
+void MakcuDevice::HandleLine(const std::string& line) {
+    bool down = false;
+    if (!makcu::ParseIsDownReply(line, &down)) return;
+    {
+        std::lock_guard<std::mutex> lock(isdown_mu_);
+        isdown_value_ = down;
+        isdown_valid_ = true;
+    }
+    isdown_cv_.notify_all();
+}
+
+bool MakcuDevice::QueryIsDown(const char* key, int timeout_ms, bool* out) {
+    if (!connected_.load() || !out) return false;
+
+    std::unique_lock<std::mutex> lock(isdown_mu_);
+    isdown_valid_ = false;
+    if (!WriteRaw(makcu::CmdIsDown(key))) return false;
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    if (!isdown_cv_.wait_until(lock, deadline, [this] { return isdown_valid_; })) return false;
+
+    *out = isdown_value_;
+    return true;
 }
 
 bool MakcuDevice::WriteRaw(const std::string& data) {
