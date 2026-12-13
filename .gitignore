@@ -8,3 +8,4 @@
 *.iobj
 tests/*.exe
 tests/*.obj
+tests/build.log
