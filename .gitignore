@@ -10,3 +10,5 @@ tests/*.exe
 tests/*.obj
 tests/build.log
 tests/*.ini
+tools/build.log
+tools/fake_sender.exe

@@ -1,0 +1,127 @@
+# CB — 2PC Valorant colorbot
+
+A color triggerbot **and** aimbot for a two-PC setup:
+
+- **PC1 (gaming PC)**: Valorant, OBS, the physical mouse and keyboard. Runs nothing of ours.
+- **PC2 (this app)**: receives the OBS video stream over UDP, detects enemy highlight
+  colors, and injects aim/trigger input through a **MAKCU** board connected by USB.
+
+```
+ PC1: Valorant ──► OBS Custom Output (mjpeg over UDP) ──► LAN ──► PC2: CB.exe
+ PC1: mouse ◄── MAKCU USB3        MAKCU USB2 (COM) ──► PC2: CB.exe
+                       MAKCU USB1 ──► PC1 (power/data)
+```
+
+The MAKCU sums the injected movement with the physical mouse movement, so CB only
+ever sends **relative** moves (`km.move`); absolute positioning is never used.
+
+## Requirements
+
+- Windows 10/11 x64
+- Visual Studio 2022 with the v143 toolset (MSVC 14.4x)
+- Windows SDK 10 (WIC, Winsock)
+- OBS on PC1, MAKCU flashed with the `km.` serial protocol firmware
+
+## Build
+
+```powershell
+& "D:\Visual Studio Prodotto\MSBuild\Current\Bin\MSBuild.exe" `
+  "E:\Colorbot\source_[unknowncheats.me]_\CB111\CB.vcxproj" `
+  /p:Configuration=Release /p:Platform=x64 /m /v:m /nologo
+```
+
+Output: `source_[unknowncheats.me]_\CB111\x64\Release\CB.exe` (requires elevation,
+as the original project did).
+
+## Tests
+
+```bat
+cmd /c "E:\Colorbot\source_[unknowncheats.me]_\CB111\tests\run.bat"
+```
+
+Pure, Windows-free units are covered: HSV presets, JPEG datagram reassembly, config
+persistence, Valorant presets/aim math, the FOV detector, the MAKCU protocol and the
+aim/trigger decision core. The last run: **94 checks, 0 failures**.
+
+## Configuration
+
+`CB.ini` is written next to `CB.exe` on exit and loaded on start. Defaults are tuned
+for Valorant: sensitivity `0.40`, hFOV `103°` at 1920 px, FOV box `160 × 160`,
+trigger cooldown `103 ms` (Vandal), tolerance `12`, minimum `3` pixels, decode scale
+`1/2`. All three color presets (purple, yellow, yellow 2) are enabled and matched
+simultaneously.
+
+## OBS on PC1
+
+`Settings → Output → Output Mode: Advanced → Custom Output (FFmpeg)`:
+
+| Field | Value |
+| --- | --- |
+| URL | `udp://<PC2-ip>:1234` |
+| Container Format | `mjpeg` |
+| Video Encoder | `mjpeg` |
+| Resolution / FPS | `1280×720` @ `60` |
+
+In CB, open **Video**, set `Source = UDP video`, `Bind IP = 0.0.0.0` (or the PC2
+LAN address), `Port = 1234`, `Decode scale = 1/2`, then **Apply**. The preview shows
+the stream with the FOV box and a crosshair overlay; `age` should stay below ~40 ms.
+
+`Source = Local screen` captures PC2's primary monitor with BitBlt instead, for
+testing without OBS. The screen outline is only drawn in that mode.
+
+## MAKCU
+
+Open **Makcu**, pick the COM port (`AUTO` probes every enumerated port) and
+`4000000` baud (falls back to `115200` automatically), then **Connect**. The status
+line shows `Connected: <version>`; `Test move` / `Test click` act on PC1.
+
+- `MB1..MB5` light up live from the `km.buttons` mask stream.
+- `Buttons` binds come from that same stream, keyboard binds are polled with
+  `km.isdown` (falling back to local keys when the link is down).
+- On disconnect the injected left button is always released.
+
+## UI tabs
+
+| Tab | Contents |
+| --- | --- |
+| Main | master enable, mode (trigger/aim/both), three HSV presets with live swatches and `Pick` eyedropper, tolerance, min pixels |
+| Trigger | weapon preset (cooldown/hold), cooldown, hold, random jitter, click count, test click |
+| Aim | sensitivity, resolution preset, hFOV, smoothing, max step (counts), segments, FOV box size/offset/shape |
+| Video | source, bind IP, port, decode scale, Apply/Disconnect, live stats, preview with FOV + crosshair, eyedropper |
+| Makcu | port/baud, connect, status, live button mask, test move/click |
+| Binds | aim, trigger and master toggle rows with Hold/Toggle and capture |
+
+Default binds: aim **MB2 hold**, trigger **MB1 hold**, master **MB5 toggle**.
+`Insert` hides/shows the menu.
+
+### Aim math
+
+Valorant turns `0.07 × sensitivity` degrees per mouse count. A pixel offset is
+scaled from video pixels to game pixels by `game_width / video_width`, divided by
+`smoothing / 100 + 1`, converted with the hFOV, accumulated fractionally, and only
+then clamped to `± max step` counts.
+
+## Test sender
+
+To verify the video path without PC1/OBS:
+
+```bat
+tools\run_sender.bat 127.0.0.1 1234
+```
+
+It compiles `tools/fake_sender.cpp`, then streams 1280×720 JPEG frames at ~60 fps
+with a moving purple blob. In CB's Video tab you should see ~60 fps, `bad decode`
+staying at 0, and the blob moving in the preview.
+
+## Verification checklist (real hardware)
+
+1. MAKCU on `COMx`: `Connect` shows `Connected: km.<version>`; `Test move` and
+   `Test click` move/click the physical cursor on PC1.
+2. Bind capture: press MB4 → the row shows `Mouse 4`; press `F` → `Key F`.
+3. OBS streaming: Video shows ~60 fps, `age < 40 ms`, `bad decode` stays 0.
+4. Trigger: hold MB1 over a purple/yellow target inside the FOV → shots at the
+   weapon cadence; nothing when the color is absent.
+5. Aim: hold MB2 → the crosshair converges on the blob without overshoot, with the
+   Valorant sensitivity and the matching resolution preset.
+6. Disconnect the MAKCU mid-session → status `Disconnected`, no further injection,
+   left button released.
