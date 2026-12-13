@@ -6,9 +6,12 @@
 *.suo
 *.ipdb
 *.iobj
-tests/*.exe
-tests/*.obj
-tests/build.log
-tests/*.ini
+**/tests/*.exe
+**/tests/*.obj
+**/tests/build.log
+**/tests/*.ini
 tools/build.log
-tools/fake_sender.exe
+tools/build_sender.log
+tools/build_check.log
+tools/*.exe
+tools/*.obj
