@@ -32,6 +32,42 @@ bool EnsureWinsock(std::string* error) {
     return ok;
 }
 
+std::string WsaErrorText(int code) {
+    char buf[256] = {};
+    const DWORD got = FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+                                     nullptr, static_cast<DWORD>(code), 0, buf,
+                                     static_cast<DWORD>(sizeof(buf)), nullptr);
+    std::string text;
+    if (got > 0) text.assign(buf, got);
+    while (!text.empty() &&
+           (text.back() == '\r' || text.back() == '\n' || text.back() == ' '))
+        text.pop_back();
+    return text;
+}
+
+std::string BindErrorMessage(const std::string& ip, int port, int code) {
+    const std::string shown = (ip.empty() || ip == "0.0.0.0") ? "0.0.0.0" : ip;
+    std::string out = "bind " + shown + ":" + std::to_string(port) +
+                      " failed (WSA " + std::to_string(code) + ")";
+    switch (code) {
+    case WSAEADDRINUSE:
+        out += ": port already used by another app or a second CB instance";
+        break;
+    case WSAEADDRNOTAVAIL:
+        out += ": this IP is not assigned to PC2";
+        break;
+    case WSAEACCES:
+        out += ": port reserved/excluded or blocked; try another port";
+        break;
+    default: {
+        const std::string detail = WsaErrorText(code);
+        if (!detail.empty()) out += ": " + detail;
+        break;
+    }
+    }
+    return out;
+}
+
 int DivisorForScale(int scale) {
     switch (scale) {
     case 0: return 8;
@@ -157,8 +193,9 @@ bool VideoReceiver::Start(const std::string& bind_ip, int port, std::string* err
     }
 
     if (bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
+        const int code = WSAGetLastError();
         closesocket(s);
-        if (error) *error = "bind failed (port in use?)";
+        if (error) *error = BindErrorMessage(bind_ip, port, code);
         return false;
     }
 

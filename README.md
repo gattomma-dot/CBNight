@@ -75,6 +75,21 @@ In CB, open **Video**, set `Source = UDP video`, `Bind IP = 0.0.0.0` (or the PC2
 LAN address), `Port = 1234`, `Decode scale = 1/2`, then **Apply**. The preview shows
 the stream with the FOV box and a crosshair overlay; `age` should stay below ~40 ms.
 
+If `Apply` reports a bind error, the message includes the Winsock code:
+
+- `WSA 10048`: another app or a second CB instance owns the port. Only one CB can
+  run at a time; close the other window. Check with `netstat -ano | findstr :1234`.
+- `WSA 10049`: the bind IP is not assigned to PC2. Use `0.0.0.0` or the address
+  shown by `ipconfig`.
+- `WSA 10013`: Windows reserved the port (`netsh int ipv4 show excludedportrange
+  protocol=udp`); pick a port outside the listed ranges and use the same port in OBS.
+
+The receiver accepts any MJPEG resolution, including an already-cropped stream. The
+`Decode scale` then applies to that stream, so use `1/1` if it is already small.
+Note that aim math assumes the video covers the full game width: a 160×160 crop sent
+from OBS needs the crop factor (see the Monitor tab), while a full 1280×720 frame
+works with the current presets.
+
 `Source = Local screen` captures PC2's primary monitor with BitBlt instead, for
 testing without OBS. The screen outline is only drawn in that mode.
 

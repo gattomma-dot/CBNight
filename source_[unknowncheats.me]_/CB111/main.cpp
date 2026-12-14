@@ -30,6 +30,16 @@ void CleanupRenderTarget();
 LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
 int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
+    // One receiver can own the UDP port. Starting a second copy used to leave the
+    // new window showing a bind error while the first one received the stream.
+    HANDLE single_instance = ::CreateMutexW(nullptr, TRUE, L"Local\\CB_2PC_Valorant");
+    if (single_instance && ::GetLastError() == ERROR_ALREADY_EXISTS) {
+        ::MessageBoxW(nullptr, L"CB is already running.\nClose the other window before starting it again.",
+                      L"CB", MB_OK | MB_ICONINFORMATION);
+        ::CloseHandle(single_instance);
+        return 0;
+    }
+
     ImGui_ImplWin32_EnableDpiAwareness();
     const float dpiScale = ImGui_ImplWin32_GetDpiScaleForMonitor(
         MonitorFromPoint(POINT{ 100, 100 }, MONITOR_DEFAULTTONEAREST));
@@ -153,6 +163,7 @@ int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
     CleanupDeviceD3D();
     ::DestroyWindow(hwnd);
     ::UnregisterClassW(wc.lpszClassName, wc.hInstance);
+    if (single_instance) ::CloseHandle(single_instance);
 
     return 0;
 }

@@ -996,6 +996,7 @@ namespace UIRenderer {
     }
 
     inline void RenderMonitor(const Layout& layout, Context& ctx) {
+        auto& state = State();
         const cb::Config cfg = ctx.cfg->Snapshot();
         const VideoStats stats = ctx.video ? ctx.video->Stats() : VideoStats{};
         const EngineStats engine = ctx.engine ? ctx.engine->Stats() : EngineStats{};
@@ -1011,8 +1012,14 @@ namespace UIRenderer {
                            static_cast<unsigned long long>(stats.dropped),
                            static_cast<unsigned long long>(stats.bad_decode), stats.width, stats.height);
         ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(138)));
-        ImGui::TextColored(UITheme::kMuted, "Frame age %lld ms · last sender %s", age,
-                           stats.last_packet_from.empty() ? "-" : stats.last_packet_from.c_str());
+        if (ctx.video && ctx.video->Running()) {
+            ImGui::TextColored(UITheme::kMuted, "Frame age %lld ms · last sender %s", age,
+                               stats.last_packet_from.empty() ? "-" : stats.last_packet_from.c_str());
+        } else if (!state.video_error.empty()) {
+            ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.45f, 1.0f), "%s", state.video_error.c_str());
+        } else {
+            ImGui::TextColored(UITheme::kMuted, "Receiver stopped: press Apply on the Video tab.");
+        }
 
         ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(162)));
         if (det_found) {
@@ -1185,13 +1192,13 @@ namespace UIRenderer {
             state.video_error.clear();
         }
 
-        if (!state.video_error.empty()) {
-            ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(322)));
-            ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.45f, 1.0f), "%s", state.video_error.c_str());
-        } else if (ctx.video && ctx.video->Running()) {
+        if (ctx.video && ctx.video->Running()) {
             ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(322)));
             ImGui::TextColored(UITheme::kMuted, "Receiver running on %s:%d",
                                cfg.bind_ip.c_str(), cfg.port);
+        } else if (!state.video_error.empty()) {
+            ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(322)));
+            ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.45f, 1.0f), "%s", state.video_error.c_str());
         } else {
             ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(322)));
             ImGui::TextColored(UITheme::kMuted, "Receiver stopped");
