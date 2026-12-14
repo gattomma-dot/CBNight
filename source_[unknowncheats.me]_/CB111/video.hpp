@@ -14,9 +14,12 @@ struct VideoStats {
     uint64_t frames = 0;
     uint64_t dropped = 0;
     uint64_t bad_decode = 0;
+    uint64_t packets = 0;               // datagrams received, decoded or not
     int width = 0;
     int height = 0;
     int64_t last_frame_ms = 0;
+    int64_t last_packet_ms = 0;
+    std::string last_packet_from;       // "a.b.c.d:port" of the newest datagram
 };
 
 // Receives a concatenated-JPEG stream over UDP (OBS Custom Output, muxer

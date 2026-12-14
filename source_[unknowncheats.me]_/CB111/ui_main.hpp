@@ -661,10 +661,8 @@ namespace UIRenderer {
         if (GetAsyncKeyState(VK_ESCAPE) & 0x8000) { state.binding = 0; return; }
         if (ImGui::IsMouseDown(0)) return;   // ignore the click that armed capture
 
-        // Mouse binds come from the MAKCU mask, but only during the first
-        // 500 ms: after that a late click near the menu must not be captured.
-        const bool mouse_window = NowMs() - state.capture_started_ms <= 500;
-        if (mouse_window && ctx.makcu && ctx.makcu->Connected()) {
+        // Mouse binds come from the MAKCU mask; a rising edge is the capture.
+        if (ctx.makcu && ctx.makcu->Connected()) {
             const uint8_t mask = ctx.makcu->Buttons();
             const uint8_t rising = static_cast<uint8_t>(mask & ~state.capture_prev_mask);
             state.capture_prev_mask = mask;
@@ -926,15 +924,27 @@ namespace UIRenderer {
                            stats.fps, static_cast<unsigned long long>(stats.dropped),
                            static_cast<unsigned long long>(stats.bad_decode), stats.width, stats.height);
         ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(372)));
-        ImGui::TextColored(UITheme::kMuted, "Age %lld ms", age);
+        ImGui::TextColored(UITheme::kMuted, "Age %lld ms · packets %llu from %s", age,
+                           static_cast<unsigned long long>(stats.packets),
+                           stats.last_packet_from.empty() ? "-" : stats.last_packet_from.c_str());
+
+        const bool no_packets = ctx.video && ctx.video->Running() && stats.packets == 0;
         const bool overlay_missing = cfg.source == 0 && state.overlay_unavailable;
-        if (overlay_missing) {
+        bool hint = false;
+        if (no_packets) {
+            ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(392)));
+            ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.45f, 1.0f),
+                               "No datagrams: allow UDP %d inbound in Windows Firewall/antivirus and check that OBS is streaming.",
+                               cfg.port);
+            hint = true;
+        } else if (overlay_missing) {
             ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(392)));
             ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.45f, 1.0f),
                                "FOV outline unavailable: screen-capture exclusion was refused.");
+            hint = true;
         }
 
-        RenderPreview(ctx, layout, overlay_missing ? 416.0f : 400.0f);
+        RenderPreview(ctx, layout, hint ? 416.0f : 400.0f);
     }
 
     inline void RenderMakcu(const Layout& layout, Context& ctx) {

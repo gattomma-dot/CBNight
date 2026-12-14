@@ -255,6 +255,15 @@ void VideoReceiver::ReceiveLoop() {
         }
 
         std::lock_guard<std::mutex> lock(stats_mu_);
+        ++stats_.packets;
+        stats_.last_packet_ms = NowMs();
+        char host[INET_ADDRSTRLEN] = {};
+        if (inet_ntop(AF_INET, &from.sin_addr, host, sizeof(host)) != nullptr) {
+            char text[64];
+            std::snprintf(text, sizeof(text), "%s:%u", host,
+                          static_cast<unsigned>(ntohs(from.sin_port)));
+            stats_.last_packet_from = text;
+        }
         stats_.dropped = reassembler.DroppedFrames() + pending_overwrites_;
     }
 }
