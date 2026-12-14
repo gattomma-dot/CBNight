@@ -106,6 +106,7 @@ void SanitizeConfig(Config& c) {
     c.sens = ClampFloat(c.sens, 0.01f, 2.0f);
     c.hfov = ClampFloat(c.hfov, 60.0f, 120.0f);
     c.game_width = ClampInt(c.game_width, 320, 7680);
+    c.source_game_width = ClampInt(c.source_game_width, 0, c.game_width);
     c.aim_smoothing = ClampInt(c.aim_smoothing, 0, 100);
     c.aim_max_step = ClampInt(c.aim_max_step, 1, 1000);
     c.aim_segments = ClampInt(c.aim_segments, 0, 32);
@@ -153,6 +154,7 @@ bool ConfigLoad(const char* path, Config& out) {
         else if (key == "sens") c.sens = ToFloat(val);
         else if (key == "hfov") c.hfov = ToFloat(val);
         else if (key == "game_width") c.game_width = ToInt(val);
+        else if (key == "source_game_width") c.source_game_width = ToInt(val);
         else if (key == "aim_smoothing") c.aim_smoothing = ToInt(val);
         else if (key == "aim_max_step") c.aim_max_step = ToInt(val);
         else if (key == "aim_segments") c.aim_segments = ToInt(val);
@@ -206,6 +208,7 @@ bool ConfigSave(const char* path, const Config& in) {
     file << "sens=" << in.sens << "\n";
     file << "hfov=" << in.hfov << "\n";
     file << "game_width=" << in.game_width << "\n";
+    file << "source_game_width=" << in.source_game_width << "\n";
     file << "aim_smoothing=" << in.aim_smoothing << "\n";
     file << "aim_max_step=" << in.aim_max_step << "\n";
     file << "aim_segments=" << in.aim_segments << "\n";
@@ -260,6 +263,7 @@ void ConfigStore::UpdateDelta(const Config& base, const Config& next) {
     CB_TAKE(sens);
     CB_TAKE(hfov);
     CB_TAKE(game_width);
+    CB_TAKE(source_game_width);
     CB_TAKE(aim_smoothing);
     CB_TAKE(aim_max_step);
     CB_TAKE(aim_segments);

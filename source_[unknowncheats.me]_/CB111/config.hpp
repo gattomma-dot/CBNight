@@ -39,6 +39,7 @@ struct Config {
     float sens = 0.40f;
     float hfov = 103.0f;
     int game_width = 1920;
+    int source_game_width = 0;    // game px covered by the video width; 0 = full game
     int aim_smoothing = 35;
     int aim_max_step = 60;        // counts per axis per frame
     int aim_segments = 0;

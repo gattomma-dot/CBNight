@@ -33,14 +33,20 @@ EngineOut Decide(const cb::Config& cfg, const Detection& det, const BindState& b
 
     // Aim: mode 0 is trigger-only.
     if (cfg.mode != 0 && binds.aim_held && frame_w > 0 && frame_h > 0) {
-        const float scale = cb::VideoToGameScale(frame_w, cfg.game_width);
+        // If OBS already sends a crop, the video covers only part of the game
+        // width. Scaling the crop's angular span (instead of pretending it is
+        // the whole screen) keeps counts per video pixel correct.
+        float video_hfov = cfg.hfov;
+        if (cfg.source_game_width > 0 && cfg.game_width > 0)
+            video_hfov *= static_cast<float>(cfg.source_game_width) /
+                          static_cast<float>(cfg.game_width);
         const float smoothing = 1.0f + static_cast<float>((std::max)(0, cfg.aim_smoothing)) / 100.0f;
 
-        const float dx_px = (det.cx - static_cast<float>(frame_w) * 0.5f) * scale / smoothing;
-        const float dy_px = (det.cy - static_cast<float>(frame_h) * 0.5f) * scale / smoothing;
+        const float dx_px = (det.cx - static_cast<float>(frame_w) * 0.5f) / smoothing;
+        const float dy_px = (det.cy - static_cast<float>(frame_h) * 0.5f) / smoothing;
 
-        const float raw_dx = cb::CountsForPixels(dx_px, cfg.sens, cfg.hfov, cfg.game_width);
-        const float raw_dy = cb::CountsForPixels(dy_px, cfg.sens, cfg.hfov, cfg.game_width);
+        const float raw_dx = cb::CountsForPixels(dx_px, cfg.sens, video_hfov, frame_w);
+        const float raw_dy = cb::CountsForPixels(dy_px, cfg.sens, video_hfov, frame_w);
 
         // Accumulate fractional counts so slow aim is not rounded to zero.
         const float acc_x = raw_dx + st.residual_x;

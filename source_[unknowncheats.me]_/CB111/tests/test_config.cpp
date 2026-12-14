@@ -10,6 +10,7 @@ void RunConfigTests() {
     cb::Config d = cb::DefaultConfig();
     CHECK(d.bind_ip == "0.0.0.0" && d.port == 1234 && d.baud == 4000000);
     CHECK(d.decode_scale == 2);                     // documented 1/2 decode
+    CHECK(d.source_game_width == 0);                // full game width by default
     CHECK(d.colors[0].enabled && d.colors[1].enabled && d.colors[2].enabled);
     CHECK(d.aim_bind.kind == 1 && d.aim_bind.key == 2);
     CHECK(d.toggle_bind.mode == 1);
@@ -23,6 +24,7 @@ void RunConfigTests() {
     in.port = 4321; in.bind_ip = "192.168.1.50"; in.sens = 0.317f;
     in.colors[1].enabled = false; in.tolerance = 21.5f;
     in.com_port = "COM7"; in.aim_bind = cb::Bind{2, 'Q', 1};
+    in.source_game_width = 128;
     CHECK(cb::ConfigSave(kPath, in));
 
     cb::Config out;
@@ -32,6 +34,7 @@ void RunConfigTests() {
     CHECK(out.tolerance > 21.4f && out.tolerance < 21.6f);
     CHECK(!out.colors[1].enabled && out.colors[0].enabled);
     CHECK(out.com_port == "COM7" && out.aim_bind.kind == 2 && out.aim_bind.key == 'Q');
+    CHECK(out.source_game_width == 128);
     std::remove(kPath);
 
     cb::ConfigStore store(cb::DefaultConfig());
@@ -57,13 +60,14 @@ void RunConfigTests() {
     {   // Corrupt/hand-edited values are clamped, not accepted as-is.
         std::ofstream bad_file("test_bad.ini");
         bad_file << "mode=9\ndecode_scale=99\nport=70000\nsens=-1\nfov_w=-5\nmin_pixels=0\n"
-                    "source=7\nbaud=123\ncolor0=1,350,10,120,-5,0,200\n";
+                    "source=7\nbaud=123\nsource_game_width=99999\ncolor0=1,350,10,120,-5,0,200\n";
         bad_file.close();
         cb::Config bad;
         CHECK(cb::ConfigLoad("test_bad.ini", bad));
         CHECK(bad.mode == 2 && bad.decode_scale == 3 && bad.port == 65535);
         CHECK(bad.sens >= 0.01f && bad.fov_w >= 1 && bad.min_pixels >= 1);
         CHECK(bad.source <= 1 && (bad.baud == 115200 || bad.baud == 4000000));
+        CHECK(bad.source_game_width == bad.game_width);   // crop cannot exceed the game
         CHECK(bad.colors[0].range.h_low <= bad.colors[0].range.h_high);
         CHECK(bad.colors[0].range.s_high <= 100.0f && bad.colors[0].range.v_high <= 100.0f);
         std::remove("test_bad.ini");

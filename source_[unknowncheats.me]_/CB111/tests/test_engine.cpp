@@ -65,6 +65,14 @@ void RunEngineTests() {
         int at720 = Decide(cfg, Det(1100, 340), b, 1280, 720, st2, 16).move_dx;
         CHECK(at720 > at1080);
     }
+    {   // cropped OBS source: 128 game px across the video, not the full 1920
+        cb::Config full = cfg; full.source_game_width = 0;
+        cb::Config crop = cfg; crop.source_game_width = 128;
+        EngineState a, b2; BindState b{true, false};
+        int full_dx = Decide(full, Det(70, 64), b, 128, 128, a, 16).move_dx;
+        int crop_dx = Decide(crop, Det(70, 64), b, 128, 128, b2, 16).move_dx;
+        CHECK(full_dx > crop_dx * 10);
+    }
     {   // disabled config never fires or moves
         cb::Config off = cfg; off.enabled = false;
         EngineState st; BindState b{true, true};

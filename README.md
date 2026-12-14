@@ -35,6 +35,10 @@ as the original project did).
 
 ## Run
 
+`CB.exe` runs on **PC2**, not on the OBS/game PC. Build it here, then copy
+`source_[unknowncheats.me]_\CB111\x64\Release\CB.exe` to PC2 (next to `cb.bat` if
+you use the launcher there). `CB.ini` is created next to the executable on PC2.
+
 Double-click `cb.bat` in the repo root (or run it from a terminal). It starts the
 built executable; Windows shows the UAC prompt because `CB.exe`'s manifest requests
 administrator. No privileges are needed for the script itself. If the executable has
@@ -55,10 +59,10 @@ reply draining) and the aim/trigger decision core. The last run: **120 checks,
 ## Configuration
 
 `CB.ini` is written next to `CB.exe` on exit and loaded on start. Defaults are tuned
-for Valorant: sensitivity `0.40`, hFOV `103°` at 1920 px, FOV box `160 × 160`,
-trigger cooldown `103 ms` (Vandal), tolerance `12`, minimum `3` pixels, decode scale
-`1/2`. All three color presets (purple, yellow, yellow 2) are enabled and matched
-simultaneously.
+for Valorant: sensitivity `0.40`, hFOV `103°` at 1920 px, video coverage `0` (full
+game width), FOV box `160 × 160`, trigger cooldown `103 ms` (Vandal), tolerance `12`,
+minimum `3` pixels, decode scale `1/2`. All three color presets (purple, yellow,
+yellow 2) are enabled and matched simultaneously.
 
 ## OBS on PC1
 
@@ -77,6 +81,10 @@ FFmpeg output is started with **Start Recording**, not Start Streaming):
 When `Output to URL` is selected, the **URL field** is the one used; the recording
 path is ignored. Press **Start Recording** to send the stream. The current profile
 must point at PC2, not at a stale address: check the URL in the Recording tab.
+
+If OBS sends an already-cropped region, set **Aim → Video covers** to the same crop
+in game pixels (e.g. `128`) so the aim math uses the crop's angular span. Without it
+a small crop makes the aim about `game_width / crop` times too strong.
 
 In CB, open **Video**, set `Source = UDP video`, `Bind IP = 0.0.0.0` (or the PC2
 LAN address), `Port = 1234`, `Decode scale = 1/2`, then **Apply**. The preview shows
@@ -128,7 +136,7 @@ The only navigation is the icon rail on the left; the header shows the page name
 | Main | master enable, mode (trigger/aim/both), three HSV presets with live swatches and `Pick` eyedropper, tolerance, min pixels |
 | Monitor | live packets/FPS/age, target pixels and centroid, bot/aim/trigger inputs, MAKCU button mask, received frame and bot view |
 | Trigger | weapon preset (cooldown/hold), cooldown, hold, random jitter, click count, test click |
-| Aim | sensitivity, resolution preset, hFOV, smoothing, max step (counts), segments, FOV box size/offset/shape |
+| Aim | sensitivity, resolution preset, hFOV, video coverage (full game or crop), smoothing, max step (counts), segments, FOV box size/offset/shape |
 | Video | source, bind IP, port, decode scale, Apply/Disconnect, live stats, preview with FOV + crosshair, eyedropper |
 | Makcu | port/baud, connect, status, live button mask, test move/click |
 | Binds | aim, trigger and master toggle rows with Hold/Toggle and capture |
@@ -142,9 +150,11 @@ Default binds: aim **MB2 hold**, trigger **MB1 hold**, master **MB5 toggle**.
 
 ### Aim math
 
-Valorant turns `0.07 × sensitivity` degrees per mouse count. A pixel offset is
-scaled from video pixels to game pixels by `game_width / video_width`, divided by
-`smoothing / 100 + 1`, converted with the hFOV, accumulated fractionally, and only
+Valorant turns `0.07 × sensitivity` degrees per mouse count. The pixel offset is
+converted using the angular span of the video: for a full frame that span is `hFOV`;
+for an OBS crop set **Aim → Video covers** to the number of game pixels across the
+video (e.g. `128` for a 128 px crop of a 1920 px game, giving `103 × 128 / 1920°`).
+The delta is divided by `smoothing / 100 + 1`, accumulated fractionally, and only
 then clamped to `± max step` counts.
 
 ## Test sender

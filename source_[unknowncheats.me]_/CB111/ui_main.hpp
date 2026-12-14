@@ -948,23 +948,29 @@ namespace UIRenderer {
 
         if (FloatRow(layout, "Horizontal FOV", "Hfov", 204, cfg.hfov, 60.0f, 120.0f, "%.1f°"))
             changed = true;
-        if (SliderRow(layout, "Smoothing", "Smooth", 244, cfg.aim_smoothing, 0, 100, "%d"))
+        if (SliderRow(layout, "Video covers", "SourceGameW", 244, cfg.source_game_width,
+                      0, cfg.game_width, "%d px"))
             changed = true;
-        if (SliderRow(layout, "Max step", "MaxStep", 284, cfg.aim_max_step, 1, 500, "%d ct"))
+        ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(274)));
+        ImGui::TextColored(UITheme::kMuted,
+                           "Game pixels across the video width: 0 = full game, 128 = 128 px crop.");
+        if (SliderRow(layout, "Smoothing", "Smooth", 308, cfg.aim_smoothing, 0, 100, "%d"))
             changed = true;
-        if (SliderRow(layout, "Segments", "Segments", 324, cfg.aim_segments, 0, 32, "%d"))
+        if (SliderRow(layout, "Max step", "MaxStep", 348, cfg.aim_max_step, 1, 500, "%d ct"))
+            changed = true;
+        if (SliderRow(layout, "Segments", "Segments", 388, cfg.aim_segments, 0, 32, "%d"))
             changed = true;
 
-        Section(layout, "FOV box (video pixels)", 374);
-        if (StepperRow(layout, "Width", "FovW", 416, cfg.fov_w, 1, 720, "px")) changed = true;
-        if (StepperRow(layout, "Height", "FovH", 456, cfg.fov_h, 1, 720, "px")) changed = true;
-        if (SliderRow(layout, "Offset X", "OffX", 496, cfg.fov_off_x, -720, 720, "%d")) changed = true;
-        if (SliderRow(layout, "Offset Y", "OffY", 536, cfg.fov_off_y, -720, 720, "%d")) changed = true;
+        Section(layout, "FOV box (video pixels)", 438);
+        if (StepperRow(layout, "Width", "FovW", 480, cfg.fov_w, 1, 720, "px")) changed = true;
+        if (StepperRow(layout, "Height", "FovH", 520, cfg.fov_h, 1, 720, "px")) changed = true;
+        if (SliderRow(layout, "Offset X", "OffX", 560, cfg.fov_off_x, -720, 720, "%d")) changed = true;
+        if (SliderRow(layout, "Offset Y", "OffY", 600, cfg.fov_off_y, -720, 720, "%d")) changed = true;
 
-        RowLabel(layout, "Shape", 576);
+        RowLabel(layout, "Shape", 640);
         const char* shapes[] = { "Square", "Circle" };
         int shape = cfg.fov_shape;
-        if (ComboField(layout, "Shape", 576, shape, shapes, 2)) {
+        if (ComboField(layout, "Shape", 640, shape, shapes, 2)) {
             cfg.fov_shape = shape;
             changed = true;
         }
