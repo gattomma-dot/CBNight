@@ -33,6 +33,13 @@ ever sends **relative** moves (`km.move`); absolute positioning is never used.
 Output: `source_[unknowncheats.me]_\CB111\x64\Release\CB.exe` (requires elevation,
 as the original project did).
 
+## Run
+
+Double-click `cb.bat` in the repo root (or run it from a terminal). It starts the
+built executable; Windows shows the UAC prompt because `CB.exe`'s manifest requests
+administrator. No privileges are needed for the script itself. If the executable has
+not been built yet, the script prints the build command instead of failing silently.
+
 ## Tests
 
 ```bat
