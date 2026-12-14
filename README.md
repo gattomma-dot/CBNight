@@ -89,9 +89,9 @@ line shows `Connected: <version>`; `Test move` / `Test click` act on PC1.
   mode 1/2 on V4 firmware). Bare-byte streams are accepted only for masks below
   `0x20` other than CR/LF: a bare `0x0A`/`0x0D` is indistinguishable from a line
   ending, and guessing would inject phantom buttons.
-- `Buttons` binds come from that same stream; keyboard binds are polled with
-  `km.isdown`, whose V4 reply is a bare `0`/`1`, falling back to local keys when the
-  link is down.
+- `Buttons` binds come from that same stream; without the MAKCU the local mouse
+  still picks the button. Keyboard binds are polled with `km.isdown`, whose V4 reply
+  is a bare `0`/`1`, falling back to local keys when the link is down.
 - If the cable is pulled, the reader detects the failed read, drops the link (status
   `Disconnected`, no latched binds) and the injected left button is released.
 - Disconnect and shutdown close the port under the writer lock, after any in-flight
@@ -99,14 +99,21 @@ line shows `Connected: <version>`; `Test move` / `Test click` act on PC1.
 
 ## UI tabs
 
+The only navigation is the icon rail on the left; the header shows the page name.
+
 | Tab | Contents |
 | --- | --- |
 | Main | master enable, mode (trigger/aim/both), three HSV presets with live swatches and `Pick` eyedropper, tolerance, min pixels |
+| Monitor | live packets/FPS/age, target pixels and centroid, bot/aim/trigger inputs, MAKCU button mask, received frame and bot view |
 | Trigger | weapon preset (cooldown/hold), cooldown, hold, random jitter, click count, test click |
 | Aim | sensitivity, resolution preset, hFOV, smoothing, max step (counts), segments, FOV box size/offset/shape |
 | Video | source, bind IP, port, decode scale, Apply/Disconnect, live stats, preview with FOV + crosshair, eyedropper |
 | Makcu | port/baud, connect, status, live button mask, test move/click |
 | Binds | aim, trigger and master toggle rows with Hold/Toggle and capture |
+
+`Monitor` shows two previews side by side: the frame as received and a dimmed bot
+view where every pixel matching an enabled HSV range is painted green. The FOV
+outline and the nearest-cluster detection centroid are drawn on the bot view.
 
 Default binds: aim **MB2 hold**, trigger **MB1 hold**, master **MB5 toggle**.
 `Insert` hides/shows the menu.

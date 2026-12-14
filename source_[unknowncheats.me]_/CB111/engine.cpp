@@ -226,7 +226,7 @@ void Engine::Loop() {
             stats_.last_cmd_ms = NowMs();
         }
 
-        UpdateStats(now, new_frame, det.found);
+        UpdateStats(now, new_frame, det, binds, cfg.enabled);
 
         if (!new_frame) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
@@ -258,13 +258,23 @@ void Engine::HandleFire(const cb::Config& cfg, int64_t now_ms) {
     release_at_ms_ = now_ms + hold;
 }
 
-void Engine::UpdateStats(int64_t now_ms, bool frame_seen, bool detected) {
+void Engine::UpdateStats(int64_t now_ms, bool frame_seen, const Detection& det,
+                         const BindState& binds, bool enabled) {
     std::lock_guard<std::mutex> lock(stats_mu_);
     if (frame_seen) {
         ++stats_.frames;
         ++fps_window_frames_;
+        if (det.found) ++stats_.detections;
+        // Keep the newest decision for the monitor. Do not overwrite it on
+        // iterations without a new frame, or the readout would flicker.
+        stats_.det_found = det.found;
+        stats_.det_cx = det.cx;
+        stats_.det_cy = det.cy;
+        stats_.det_pixels = det.pixels;
     }
-    if (detected) ++stats_.detections;
+    stats_.aim_held = binds.aim_held;
+    stats_.trigger_held = binds.trigger_held;
+    stats_.bot_enabled = enabled;
 
     if (now_ms - fps_window_start_ms_ >= 1000) {
         fps_ = static_cast<int>(fps_window_frames_);

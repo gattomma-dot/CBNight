@@ -38,11 +38,9 @@ namespace UIRenderer {
         int tab = 0;
         int last_tab = 0;
         int binding = 0;                 // 1 aim, 2 trigger, 3 master; 0 idle
-        bool wait_for_release = false;
         bool overlay_unavailable = false;
         int pick_preset = -1;            // preset index armed for the eyedropper
         uint8_t capture_prev_mask = 0;
-        int64_t capture_started_ms = 0;
         std::string video_error;
         std::string makcu_status;
         std::vector<std::string> ports;
@@ -107,24 +105,6 @@ namespace UIRenderer {
         ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(1, 1, 1, 0.045f));
     }
 
-    inline void TabButton(const char* label, int tab, ImVec2 origin) {
-        ImGui::SetCursorScreenPos(origin);
-        TransparentButtonColors();
-        ImGui::PushStyleColor(ImGuiCol_Text, State().tab == tab ? UITheme::kText : UITheme::kMuted);
-        ImGui::PushFont(UITheme::heading_font);
-        if (ImGui::Button(label, ImVec2(Px(92), Px(58)))) State().tab = tab;
-        ImGui::PopFont();
-        ImGui::PopStyleColor(4);
-        if (State().tab == tab) {
-            float text_width = ImGui::CalcTextSize(label).x;
-            float center = origin.x + Px(46);
-            ImGui::GetWindowDrawList()->AddRectFilled(
-                ImVec2(center - text_width * 0.5f, origin.y + Px(51)),
-                ImVec2(center + text_width * 0.5f, origin.y + Px(54)),
-                ImGui::GetColorU32(UITheme::kAccent), Px(2));
-        }
-    }
-
     inline void RailButton(int tab, ImVec2 origin, const char* name) {
         ImGui::SetCursorScreenPos(origin);
         TransparentButtonColors();
@@ -138,27 +118,34 @@ namespace UIRenderer {
         ImU32 color = ImGui::GetColorU32(State().tab == tab ? UITheme::kAccent : UITheme::kMuted);
         ImVec2 c(origin.x + Px(22), origin.y + Px(22));
         switch (tab) {
-        case 0:  // crosshair
+        case 0:  // main: crosshair
             draw->AddCircle(c, Px(7), color, 24, Px(1.5f));
             draw->AddLine(ImVec2(c.x - Px(11), c.y), ImVec2(c.x - Px(4), c.y), color, Px(1.5f));
             draw->AddLine(ImVec2(c.x + Px(4), c.y), ImVec2(c.x + Px(11), c.y), color, Px(1.5f));
             draw->AddLine(ImVec2(c.x, c.y - Px(11)), ImVec2(c.x, c.y - Px(4)), color, Px(1.5f));
             draw->AddLine(ImVec2(c.x, c.y + Px(4)), ImVec2(c.x, c.y + Px(11)), color, Px(1.5f));
             break;
-        case 1:  // trigger: dot in ring
+        case 1:  // monitor: eye
+            draw->AddBezierQuadratic(ImVec2(c.x - Px(11), c.y), ImVec2(c.x, c.y - Px(11)),
+                                     ImVec2(c.x + Px(11), c.y), color, Px(1.5f));
+            draw->AddBezierQuadratic(ImVec2(c.x + Px(11), c.y), ImVec2(c.x, c.y + Px(11)),
+                                     ImVec2(c.x - Px(11), c.y), color, Px(1.5f));
+            draw->AddCircleFilled(c, Px(3.5f), color, 12);
+            break;
+        case 2:  // trigger: dot in ring
             draw->AddCircle(c, Px(9), color, 24, Px(1.5f));
             draw->AddCircleFilled(c, Px(3), color, 12);
             break;
-        case 2:  // aim: arrow
+        case 3:  // aim: arrow
             draw->AddLine(ImVec2(c.x - Px(8), c.y + Px(8)), ImVec2(c.x + Px(6), c.y - Px(6)), color, Px(1.5f));
             draw->AddLine(ImVec2(c.x + Px(6), c.y - Px(6)), ImVec2(c.x + Px(2), c.y - Px(6)), color, Px(1.5f));
             draw->AddLine(ImVec2(c.x + Px(6), c.y - Px(6)), ImVec2(c.x + Px(6), c.y - Px(2)), color, Px(1.5f));
             break;
-        case 3:  // video: screen
+        case 4:  // video: screen
             draw->AddRect(ImVec2(c.x - Px(10), c.y - Px(7)), ImVec2(c.x + Px(10), c.y + Px(7)), color, Px(2), 0, Px(1.5f));
             draw->AddLine(ImVec2(c.x - Px(4), c.y + Px(11)), ImVec2(c.x + Px(4), c.y + Px(11)), color, Px(1.5f));
             break;
-        case 4:  // makcu: plug
+        case 5:  // makcu: plug
             draw->AddRect(ImVec2(c.x - Px(8), c.y - Px(7)), ImVec2(c.x + Px(6), c.y + Px(7)), color, Px(2), 0, Px(1.5f));
             draw->AddLine(ImVec2(c.x + Px(6), c.y), ImVec2(c.x + Px(11), c.y), color, Px(1.5f));
             break;
@@ -560,16 +547,139 @@ namespace UIRenderer {
             return true;
         }
 
+        void Update(ID3D11DeviceContext* context, const uint8_t* data, int stride) {
+            if (!texture || !context || !data || stride <= 0) return;
+            context->UpdateSubresource(texture, 0, nullptr, data,
+                                       static_cast<UINT>(stride), 0);
+        }
+
         void Update(ID3D11DeviceContext* context, const Frame& frame) {
-            if (!texture || !context) return;
-            context->UpdateSubresource(texture, 0, nullptr, frame.bgra.data(),
-                                       static_cast<UINT>(frame.stride), 0);
+            Update(context, frame.bgra.data(), frame.stride);
         }
     };
 
     inline PreviewTexture& Preview() {
         static PreviewTexture texture;
         return texture;
+    }
+
+    inline PreviewTexture& BotPreview() {
+        static PreviewTexture texture;
+        return texture;
+    }
+
+    // Debug view of what the detector sees: matched pixels are painted green and
+    // everything outside the FOV is dimmed. Rebuilt at a capped rate so a 1:1
+    // decode cannot stall the UI thread.
+    struct BotView {
+        int width = 0, height = 0;
+        std::vector<uint8_t> bgra;
+        RectI roi{};
+        int matches = 0;
+        int ranges = 0;
+        uint64_t src_key = 0;
+        uint64_t src_seq = 0;
+        int64_t built_ms = 0;
+        bool valid = false;
+    };
+
+    inline BotView& MonitorView() {
+        static BotView view;
+        return view;
+    }
+
+    inline void BuildBotView(BotView& view, const Frame& frame, const cb::Config& cfg) {
+        if (frame.width <= 0 || frame.height <= 0 || frame.stride <= 0 || frame.bgra.empty())
+            return;
+        const int64_t now = NowMs();
+        const int64_t interval =
+            (static_cast<int64_t>(frame.width) * frame.height > 600000) ? 120 : 60;
+        if (view.valid && view.src_key == static_cast<uint64_t>(frame.timestamp_ms) &&
+            view.src_seq == frame.seq)
+            return;                                    // same frame: nothing changed
+        if (view.valid && now - view.built_ms < interval) return;   // cap the work rate
+
+        cb::HsvRange ranges[3];
+        int range_count = 0;
+        for (const cb::ColorPreset& color : cfg.colors)
+            if (color.enabled && range_count < 3) ranges[range_count++] = color.range;
+
+        const RectI roi = FovRect(frame.width, frame.height, cfg.fov_w, cfg.fov_h,
+                                  cfg.fov_off_x, cfg.fov_off_y);
+        const float center_x = roi.x + roi.w * 0.5f;
+        const float center_y = roi.y + roi.h * 0.5f;
+        const float radius = (std::min)(roi.w, roi.h) * 0.5f;
+        const float radius2 = radius * radius;
+        const bool circular = cfg.fov_shape == 1;
+
+        view.bgra.resize(static_cast<size_t>(frame.width) * frame.height * 4);
+        view.width = frame.width;
+        view.height = frame.height;
+        view.roi = roi;
+        view.ranges = range_count;
+        view.matches = 0;
+
+        for (int y = 0; y < frame.height; ++y) {
+            const uint8_t* src_row = frame.bgra.data() + static_cast<size_t>(y) * frame.stride;
+            uint8_t* dst_row = view.bgra.data() + static_cast<size_t>(y) * frame.width * 4;
+            for (int x = 0; x < frame.width; ++x) {
+                const uint8_t* src = src_row + static_cast<size_t>(x) * 4;
+                uint8_t* dst = dst_row + static_cast<size_t>(x) * 4;
+                bool in_roi = x >= roi.x && x < roi.x + roi.w && y >= roi.y && y < roi.y + roi.h;
+                if (in_roi && circular) {
+                    const float dx = x + 0.5f - center_x;
+                    const float dy = y + 0.5f - center_y;
+                    if (dx * dx + dy * dy > radius2) in_roi = false;
+                }
+                bool matched = false;
+                if (in_roi && range_count > 0)
+                    matched = cb::HsvMatchesAny(cb::RgbToHsv(src[2], src[1], src[0]),
+                                                ranges, range_count);
+                if (matched) {
+                    ++view.matches;
+                    dst[0] = 70;    // B
+                    dst[1] = 255;   // G
+                    dst[2] = 110;   // R
+                } else {
+                    const int shade = in_roi ? 120 : 38;   // keep the FOV readable
+                    dst[0] = static_cast<uint8_t>(src[0] * shade / 255);
+                    dst[1] = static_cast<uint8_t>(src[1] * shade / 255);
+                    dst[2] = static_cast<uint8_t>(src[2] * shade / 255);
+                }
+                dst[3] = 255;
+            }
+        }
+        view.src_key = static_cast<uint64_t>(frame.timestamp_ms);
+        view.src_seq = frame.seq;
+        view.built_ms = now;
+        view.valid = true;
+    }
+
+    // Uploads `data` into `texture` when the key changed and draws it centred in
+    // the box. Returns false when no texture is available.
+    inline bool DrawImage(PreviewTexture& texture, ID3D11Device* device,
+                          ID3D11DeviceContext* context, const uint8_t* data, int stride,
+                          int width, int height, uint64_t key, ImVec2 box_min, ImVec2 box_max,
+                          float pad, ImVec2& image_pos, float& scale) {
+        if (!data || width <= 0 || height <= 0 || stride <= 0) return false;
+        if (texture.w != width || texture.h != height || !texture.srv)
+            texture.Create(device, width, height);
+        if (texture.srv && key != texture.seq) {
+            texture.Update(context, data, stride);
+            texture.seq = key;
+        }
+        if (!texture.srv) return false;
+        const float available_w = box_max.x - box_min.x - pad * 2.0f;
+        const float available_h = box_max.y - box_min.y - pad * 2.0f;
+        if (available_w <= 1.0f || available_h <= 1.0f) return false;
+        scale = (std::min)(available_w / static_cast<float>(width),
+                           available_h / static_cast<float>(height));
+        const ImVec2 image_size(width * scale, height * scale);
+        image_pos = ImVec2(box_min.x + (box_max.x - box_min.x - image_size.x) * 0.5f,
+                           box_min.y + (box_max.y - box_min.y - image_size.y) * 0.5f);
+        ImGui::SetCursorScreenPos(image_pos);
+        ImGui::Image(texture.srv, image_size);
+        return true;
     }
 
     inline void RenderPreview(Context& ctx, const Layout& layout, float y) {
@@ -673,6 +783,19 @@ namespace UIRenderer {
                         state.binding = 0;
                         return;
                     }
+                }
+            }
+        } else {
+            // Without the MAKCU the local mouse can still pick the button index,
+            // so the bind is configurable before PC1 is wired up. The same bit
+            // is what the button stream will report once the device is online.
+            static const int mouse_vks[5] = { VK_LBUTTON, VK_RBUTTON, VK_MBUTTON,
+                                              VK_XBUTTON1, VK_XBUTTON2 };
+            for (int i = 0; i < 5; ++i) {
+                if (GetAsyncKeyState(mouse_vks[i]) & 0x8000) {
+                    SetBind(ctx, state.binding, 1, i + 1);
+                    state.binding = 0;
+                    return;
                 }
             }
         }
@@ -847,6 +970,164 @@ namespace UIRenderer {
         }
 
         if (changed) ctx.cfg->UpdateDelta(base, cfg);
+    }
+
+    inline void StatusChip(ImDrawList* draw, ImVec2 at, float& cursor, const char* label, bool on) {
+        const ImVec2 text = ImGui::CalcTextSize(label);
+        const ImVec2 lo(at.x + cursor, at.y);
+        const ImVec2 hi(lo.x + text.x + Px(18), lo.y + Px(26));
+        draw->AddRectFilled(lo, hi,
+                            ImGui::GetColorU32(on ? UITheme::kAccent
+                                                  : ImVec4(0.09f, 0.09f, 0.13f, 1.0f)), Px(5));
+        draw->AddRect(lo, hi,
+                      ImGui::GetColorU32(on ? UITheme::kAccent
+                                            : ImVec4(0.16f, 0.16f, 0.22f, 1.0f)), Px(5));
+        draw->AddText(ImVec2(lo.x + Px(9), lo.y + Px(5)),
+                      ImGui::GetColorU32(on ? ImVec4(1, 1, 1, 1) : UITheme::kMuted), label);
+        cursor += text.x + Px(18) + Px(8);
+    }
+
+    inline void DrawPreviewBox(ImVec2 box_min, ImVec2 box_max, const char* title) {
+        auto* draw = ImGui::GetWindowDrawList();
+        draw->AddRectFilled(box_min, box_max, IM_COL32(12, 12, 20, 255), Px(6));
+        draw->AddRect(box_min, box_max, IM_COL32(40, 40, 56, 255), Px(6));
+        ImGui::SetCursorScreenPos(ImVec2(box_min.x + Px(10), box_min.y + Px(8)));
+        ImGui::TextColored(UITheme::kMuted, "%s", title);
+    }
+
+    inline void RenderMonitor(const Layout& layout, Context& ctx) {
+        const cb::Config cfg = ctx.cfg->Snapshot();
+        const VideoStats stats = ctx.video ? ctx.video->Stats() : VideoStats{};
+        const EngineStats engine = ctx.engine ? ctx.engine->Stats() : EngineStats{};
+        FramePtr frame = ctx.video ? ctx.video->Latest() : nullptr;
+        const long long age = frame ? static_cast<long long>(NowMs() - frame->timestamp_ms) : -1;
+        const bool det_found = frame != nullptr && age >= 0 && age < 1000 && engine.det_found;
+        auto* draw = ImGui::GetWindowDrawList();
+
+        Section(layout, "Live status", 82);
+        ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(116)));
+        ImGui::TextColored(UITheme::kMuted, "FPS %d · packets %llu · dropped %llu · bad decode %llu · %dx%d",
+                           stats.fps, static_cast<unsigned long long>(stats.packets),
+                           static_cast<unsigned long long>(stats.dropped),
+                           static_cast<unsigned long long>(stats.bad_decode), stats.width, stats.height);
+        ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(138)));
+        ImGui::TextColored(UITheme::kMuted, "Frame age %lld ms · last sender %s", age,
+                           stats.last_packet_from.empty() ? "-" : stats.last_packet_from.c_str());
+
+        ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(162)));
+        if (det_found) {
+            ImGui::TextColored(ImVec4(0.36f, 0.86f, 0.52f, 1.0f),
+                               "Target: %d px · centroid (%.1f, %.1f) · engine %d fps",
+                               engine.det_pixels, engine.det_cx, engine.det_cy, engine.fps);
+        } else {
+            ImGui::TextColored(UITheme::kMuted,
+                               "Target: none · engine %d fps · %llu detections total",
+                               engine.fps, static_cast<unsigned long long>(engine.detections));
+        }
+
+        Section(layout, "Inputs", 198);
+        char chip[64];
+        float cursor = 0.0f;
+        const ImVec2 chip_origin(layout.left, layout.origin.y + Px(234));
+        std::snprintf(chip, sizeof(chip), "Bot %s", engine.bot_enabled ? "ON" : "OFF");
+        StatusChip(draw, chip_origin, cursor, chip, engine.bot_enabled);
+        std::snprintf(chip, sizeof(chip), "Aim %s", engine.aim_held ? "HELD" : "idle");
+        StatusChip(draw, chip_origin, cursor, chip, engine.aim_held);
+        std::snprintf(chip, sizeof(chip), "Trigger %s", engine.trigger_held ? "HELD" : "idle");
+        StatusChip(draw, chip_origin, cursor, chip, engine.trigger_held);
+        std::snprintf(chip, sizeof(chip), "Target %s", det_found ? "FOUND" : "none");
+        StatusChip(draw, chip_origin, cursor, chip, det_found);
+
+        ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(274)));
+        ImGui::TextUnformatted("MAKCU buttons");
+        const uint8_t mask = ctx.makcu && ctx.makcu->Connected() ? ctx.makcu->Buttons() : 0;
+        for (int i = 0; i < 5; ++i) {
+            const bool down = ((mask >> i) & 1u) != 0;
+            const ImVec2 pos(layout.control + Px(static_cast<float>(i) * 62.0f),
+                             layout.origin.y + Px(270));
+            draw->AddRectFilled(pos, ImVec2(pos.x + Px(54), pos.y + Px(28)),
+                                down ? ImGui::GetColorU32(UITheme::kAccent)
+                                     : IM_COL32(24, 24, 36, 255), Px(5));
+            char label[8];
+            std::snprintf(label, sizeof(label), "MB%d", i + 1);
+            const ImVec2 text_size = ImGui::CalcTextSize(label);
+            draw->AddText(ImVec2(pos.x + (Px(54) - text_size.x) * 0.5f, pos.y + Px(6)),
+                          ImGui::GetColorU32(down ? ImVec4(1, 1, 1, 1) : UITheme::kMuted), label);
+        }
+        ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(308)));
+        ImGui::TextColored(UITheme::kMuted, "Binds: Aim %s · Trigger %s · Master %s",
+                           BindText(cfg.aim_bind).c_str(), BindText(cfg.trigger_bind).c_str(),
+                           BindText(cfg.toggle_bind).c_str());
+
+        Section(layout, "Receiver frame and bot view", 342);
+        const float top = layout.origin.y + Px(382);
+        const float bottom = layout.origin.y + ImGui::GetIO().DisplaySize.y - Px(44);
+        const float gap = Px(12);
+        const float box_w = (layout.right - layout.left - gap) * 0.5f;
+        const ImVec2 left_min(layout.left, top);
+        const ImVec2 left_max(left_min.x + box_w, bottom);
+        const ImVec2 right_min(left_max.x + gap, top);
+        const ImVec2 right_max(layout.right, bottom);
+
+        DrawPreviewBox(left_min, left_max, "Receiver frame");
+        DrawPreviewBox(right_min, right_max, "Bot view · green = matched pixels");
+
+        if (!frame || frame->width <= 0 || frame->height <= 0) {
+            ImGui::SetCursorScreenPos(ImVec2(left_min.x + Px(10), left_min.y + Px(30)));
+            ImGui::TextColored(UITheme::kMuted, "No frame: start the video source.");
+            return;
+        }
+
+        BotView& view = MonitorView();
+        BuildBotView(view, *frame, cfg);
+
+        ImVec2 raw_pos, bot_pos;
+        float raw_scale = 1.0f, bot_scale = 1.0f;
+        const bool raw_ok = DrawImage(Preview(), ctx.device, ctx.context, frame->bgra.data(),
+                                      frame->stride, frame->width, frame->height,
+                                      static_cast<uint64_t>(frame->timestamp_ms),
+                                      left_min, left_max, Px(10), raw_pos, raw_scale);
+        const bool bot_ok = view.valid &&
+            DrawImage(BotPreview(), ctx.device, ctx.context, view.bgra.data(),
+                      view.width * 4, view.width, view.height, view.src_key,
+                      right_min, right_max, Px(10), bot_pos, bot_scale);
+        if (!raw_ok || !bot_ok) {
+            ImGui::SetCursorScreenPos(ImVec2(left_min.x + Px(10), left_min.y + Px(30)));
+            ImGui::TextColored(UITheme::kMuted, "Preview texture unavailable.");
+            return;
+        }
+
+        ImGui::SetCursorScreenPos(ImVec2(right_min.x + Px(10), right_max.y - Px(24)));
+        ImGui::TextColored(UITheme::kMuted, "%d matched px · %d color ranges · %s",
+                           view.matches, view.ranges,
+                           view.ranges == 0 ? "no colors enabled" : "detector colors enabled");
+
+        auto map = [&](float x, float y) {
+            return ImVec2(bot_pos.x + x * bot_scale, bot_pos.y + y * bot_scale);
+        };
+        const float roi_cx = view.roi.x + view.roi.w * 0.5f;
+        const float roi_cy = view.roi.y + view.roi.h * 0.5f;
+        if (cfg.fov_shape == 1) {
+            draw->AddCircle(map(roi_cx, roi_cy), (std::min)(view.roi.w, view.roi.h) * 0.5f * bot_scale,
+                            IM_COL32(160, 140, 255, 220), 32, Px(1.5f));
+        } else {
+            draw->AddRect(map(static_cast<float>(view.roi.x), static_cast<float>(view.roi.y)),
+                          map(static_cast<float>(view.roi.x + view.roi.w),
+                              static_cast<float>(view.roi.y + view.roi.h)),
+                          IM_COL32(160, 140, 255, 220), 0.0f, 0, Px(1.5f));
+        }
+        if (det_found && engine.det_pixels > 0) {
+            const ImVec2 p = map(engine.det_cx, engine.det_cy);
+            draw->AddCircle(p, Px(7), IM_COL32(80, 255, 130, 255), 20, Px(2.0f));
+            draw->AddLine(ImVec2(p.x - Px(12), p.y), ImVec2(p.x - Px(9), p.y),
+                          IM_COL32(80, 255, 130, 255), Px(1.5f));
+            draw->AddLine(ImVec2(p.x + Px(9), p.y), ImVec2(p.x + Px(12), p.y),
+                          IM_COL32(80, 255, 130, 255), Px(1.5f));
+            draw->AddLine(ImVec2(p.x, p.y - Px(12)), ImVec2(p.x, p.y - Px(9)),
+                          IM_COL32(80, 255, 130, 255), Px(1.5f));
+            draw->AddLine(ImVec2(p.x, p.y + Px(9)), ImVec2(p.x, p.y + Px(12)),
+                          IM_COL32(80, 255, 130, 255), Px(1.5f));
+        }
     }
 
     inline void RenderVideo(const Layout& layout, Context& ctx) {
@@ -1043,7 +1324,6 @@ namespace UIRenderer {
         if (ImGui::Button((text + "###capture").c_str(), ImVec2(Px(230), Px(32)))) {
             state.binding = which;
             state.capture_prev_mask = (ctx.makcu && ctx.makcu->Connected()) ? ctx.makcu->Buttons() : 0;
-            state.capture_started_ms = NowMs();
         }
         if (listening)
             ImGui::GetWindowDrawList()->AddRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(),
@@ -1078,10 +1358,10 @@ namespace UIRenderer {
 
         ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(344)));
         ImGui::TextColored(UITheme::kMuted, "%s",
-                           "Mouse binds are read from the MAKCU stream and need it connected;");
+                           "Mouse binds use the MAKCU button stream when connected; without it the local");
         ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(364)));
         ImGui::TextColored(UITheme::kMuted, "%s",
-                           "keyboard binds are polled with km.isdown, falling back to local keys.");
+                           "mouse still picks the button. Keyboard binds fall back to local keys.");
     }
 
     inline void Render(Context& ctx, bool& should_exit) {
@@ -1115,10 +1395,11 @@ namespace UIRenderer {
         ImGui::TextColored(UITheme::kAccent, "CB");
         ImGui::PopFont();
 
-        const char* tab_names[6] = { "Main", "Trigger", "Aim", "Video", "Makcu", "Binds" };
-        for (int i = 0; i < 6; ++i)
-            TabButton(tab_names[i], i, ImVec2(origin.x + Px(82 + static_cast<float>(i) * 92), origin.y));
-        for (int i = 0; i < 6; ++i)
+        const char* tab_names[7] = { "Main", "Monitor", "Trigger", "Aim",
+                                     "Video", "Makcu", "Binds" };
+        ImGui::SetCursorScreenPos(ImVec2(origin.x + Px(52), origin.y + Px(21)));
+        ImGui::TextColored(UITheme::kMuted, "· %s", tab_names[state.tab]);
+        for (int i = 0; i < 7; ++i)
             RailButton(i, ImVec2(origin.x + Px(10), origin.y + Px(80 + static_cast<float>(i) * 56)),
                        tab_names[i]);
 
@@ -1136,10 +1417,11 @@ namespace UIRenderer {
         Layout layout{ origin.x + Px(94), origin.x + Px(268), origin.x + size.x - Px(38), origin };
         switch (state.tab) {
         case 0: RenderMain(layout, ctx); break;
-        case 1: RenderTrigger(layout, ctx); break;
-        case 2: RenderAim(layout, ctx); break;
-        case 3: RenderVideo(layout, ctx); break;
-        case 4: RenderMakcu(layout, ctx); break;
+        case 1: RenderMonitor(layout, ctx); break;
+        case 2: RenderTrigger(layout, ctx); break;
+        case 3: RenderAim(layout, ctx); break;
+        case 4: RenderVideo(layout, ctx); break;
+        case 5: RenderMakcu(layout, ctx); break;
         default: RenderBinds(layout, ctx); break;
         }
 

@@ -44,6 +44,14 @@ struct EngineStats {
     uint64_t detections = 0;
     int64_t last_cmd_ms = 0;
     std::string last_error;
+    // Newest decision, for the live monitor.
+    bool det_found = false;
+    float det_cx = 0.0f;
+    float det_cy = 0.0f;
+    int det_pixels = 0;
+    bool aim_held = false;
+    bool trigger_held = false;
+    bool bot_enabled = false;
 };
 
 // Threaded runtime: pulls frames, detects, turns decisions into MAKCU commands.
@@ -63,7 +71,8 @@ public:
 private:
     void Loop();
     void HandleFire(const cb::Config& cfg, int64_t now_ms);
-    void UpdateStats(int64_t now_ms, bool frame_seen, bool detected);
+    void UpdateStats(int64_t now_ms, bool frame_seen, const Detection& det,
+                     const BindState& binds, bool enabled);
 
     VideoReceiver* video_ = nullptr;
     cb::MakcuDevice* makcu_ = nullptr;
