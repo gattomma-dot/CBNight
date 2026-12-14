@@ -18,6 +18,10 @@ void RunValorantTests();
 void RunDetectorTests();
 void RunMakcuProtoTests();
 void RunEngineTests();
+void RunAbcurvesTests();
+void RunFadeTests();
+void RunAssistTests();
+void RunStreamTests();
 
 int main() {
     RunHsvTests();
@@ -27,6 +31,10 @@ int main() {
     RunDetectorTests();
     RunMakcuProtoTests();
     RunEngineTests();
+    RunAbcurvesTests();
+    RunFadeTests();
+    RunAssistTests();
+    RunStreamTests();
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     if (g_failures) { std::printf("TESTS FAILED\n"); return 1; }
     std::printf("ALL TESTS PASSED\n");

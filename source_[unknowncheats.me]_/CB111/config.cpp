@@ -111,6 +111,14 @@ void SanitizeConfig(Config& c) {
     c.aim_smoothing = ClampInt(c.aim_smoothing, 0, 100);
     c.aim_max_step = ClampInt(c.aim_max_step, 1, 1000);
     c.aim_segments = ClampInt(c.aim_segments, 0, 32);
+    c.aim_humanize_ms = ClampInt(c.aim_humanize_ms, 10, 250);
+    c.aim_assist_pct = ClampInt(c.aim_assist_pct, 0, 100);
+    c.aim_hold_ms = ClampInt(c.aim_hold_ms, 0, 500);
+    if (c.aim_model_ms != 8 && c.aim_model_ms != 16 && c.aim_model_ms != 32)
+        c.aim_model_ms = 16;
+    c.aim_latency_ms = ClampInt(c.aim_latency_ms, 0, 300);
+    c.aim_deadband_px = ClampFloat(c.aim_deadband_px, 0.0f, 100.0f);
+    c.aim_hysteresis_px = ClampFloat(c.aim_hysteresis_px, c.aim_deadband_px, 200.0f);
 
     c.fov_w = ClampInt(c.fov_w, 1, 4096);
     c.fov_h = ClampInt(c.fov_h, 1, 4096);
@@ -162,6 +170,14 @@ bool ConfigLoad(const char* path, Config& out) {
         else if (key == "aim_smoothing") c.aim_smoothing = ToInt(val);
         else if (key == "aim_max_step") c.aim_max_step = ToInt(val);
         else if (key == "aim_segments") c.aim_segments = ToInt(val);
+        else if (key == "aim_humanize_ms") c.aim_humanize_ms = ToInt(val);
+        else if (key == "aim_assist_pct") c.aim_assist_pct = ToInt(val);
+        else if (key == "aim_hold_ms") c.aim_hold_ms = ToInt(val);
+        else if (key == "aim_lock_mouse") c.aim_lock_mouse = ToInt(val) != 0;
+        else if (key == "aim_model_ms") c.aim_model_ms = ToInt(val);
+        else if (key == "aim_latency_ms") c.aim_latency_ms = ToInt(val);
+        else if (key == "aim_deadband_px") c.aim_deadband_px = ToFloat(val);
+        else if (key == "aim_hysteresis_px") c.aim_hysteresis_px = ToFloat(val);
         else if (key == "fov_w") c.fov_w = ToInt(val);
         else if (key == "fov_h") c.fov_h = ToInt(val);
         else if (key == "fov_off_x") c.fov_off_x = ToInt(val);
@@ -219,6 +235,14 @@ bool ConfigSave(const char* path, const Config& in) {
     file << "aim_smoothing=" << in.aim_smoothing << "\n";
     file << "aim_max_step=" << in.aim_max_step << "\n";
     file << "aim_segments=" << in.aim_segments << "\n";
+    file << "aim_humanize_ms=" << in.aim_humanize_ms << "\n";
+    file << "aim_assist_pct=" << in.aim_assist_pct << "\n";
+    file << "aim_hold_ms=" << in.aim_hold_ms << "\n";
+    file << "aim_lock_mouse=" << (in.aim_lock_mouse ? 1 : 0) << "\n";
+    file << "aim_model_ms=" << in.aim_model_ms << "\n";
+    file << "aim_latency_ms=" << in.aim_latency_ms << "\n";
+    file << "aim_deadband_px=" << std::fixed << in.aim_deadband_px << "\n";
+    file << "aim_hysteresis_px=" << std::fixed << in.aim_hysteresis_px << "\n";
     file << "fov_w=" << in.fov_w << "\n";
     file << "fov_h=" << in.fov_h << "\n";
     file << "fov_off_x=" << in.fov_off_x << "\n";
@@ -277,6 +301,14 @@ void ConfigStore::UpdateDelta(const Config& base, const Config& next) {
     CB_TAKE(aim_smoothing);
     CB_TAKE(aim_max_step);
     CB_TAKE(aim_segments);
+    CB_TAKE(aim_humanize_ms);
+    CB_TAKE(aim_assist_pct);
+    CB_TAKE(aim_hold_ms);
+    CB_TAKE(aim_lock_mouse);
+    CB_TAKE(aim_model_ms);
+    CB_TAKE(aim_latency_ms);
+    CB_TAKE(aim_deadband_px);
+    CB_TAKE(aim_hysteresis_px);
     CB_TAKE(fov_w);
     CB_TAKE(fov_h);
     CB_TAKE(fov_off_x);

@@ -78,6 +78,17 @@ inline std::string CmdVersion() {
     return "km.version()\r\n";
 }
 
+// Directional locks discard physical mouse movement on that axis while still
+// passing injected km.move reports. They are how the assist takes ownership
+// without any absolute/forced aim command.
+inline std::string CmdLockX(int on) {
+    return on ? "km.lock_mx(1)\r\n" : "km.lock_mx(0)\r\n";
+}
+
+inline std::string CmdLockY(int on) {
+    return on ? "km.lock_my(1)\r\n" : "km.lock_my(0)\r\n";
+}
+
 // Accepts both bare mask bytes and "km.<mask>\r\n" frames, ignoring ASCII echo
 // text so a noisy device cannot desynchronise the button state.
 //

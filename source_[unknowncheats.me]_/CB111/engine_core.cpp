@@ -6,7 +6,8 @@
 #include "valorant.hpp"
 
 EngineOut Decide(const cb::Config& cfg, const Detection& aim_det, const Detection& trigger_det,
-                 const BindState& binds, int frame_w, int frame_h, EngineState& st, int delta_ms) {
+                 const BindState& binds, int frame_w, int frame_h, EngineState& st, int delta_ms,
+                 bool compute_move) {
     EngineOut out;
 
     // Cooldown ticks down even while no target is visible.
@@ -43,10 +44,23 @@ EngineOut Decide(const cb::Config& cfg, const Detection& aim_det, const Detectio
         if (cfg.source_game_width > 0 && cfg.game_width > 0)
             video_hfov *= static_cast<float>(cfg.source_game_width) /
                           static_cast<float>(cfg.game_width);
-        const float smoothing = 1.0f + static_cast<float>((std::max)(0, cfg.aim_smoothing)) / 100.0f;
+        const float center_dx = aim_det.cx - static_cast<float>(frame_w) * 0.5f;
+        const float center_dy = aim_det.cy - static_cast<float>(frame_h) * 0.5f;
 
-        const float dx_px = (aim_det.cx - static_cast<float>(frame_w) * 0.5f) / smoothing;
-        const float dy_px = (aim_det.cy - static_cast<float>(frame_h) * 0.5f) / smoothing;
+        out.aim_found = true;
+        out.aim_error_x = cb::CountsForPixels(center_dx, cfg.sens, video_hfov, frame_w);
+        out.aim_error_y = cb::CountsForPixels(center_dy, cfg.sens, video_hfov, frame_w);
+        out.aim_error_px_x = center_dx;
+        out.aim_error_px_y = center_dy;
+        out.aim_video_hfov_deg = video_hfov;
+
+        // The smooth per-frame path is kept for tests and as a fallback. The
+        // engine hands the raw error above to the 1 kHz humanizer instead.
+        if (!compute_move) return out;
+
+        const float smoothing = 1.0f + static_cast<float>((std::max)(0, cfg.aim_smoothing)) / 100.0f;
+        const float dx_px = center_dx / smoothing;
+        const float dy_px = center_dy / smoothing;
 
         const float raw_dx = cb::CountsForPixels(dx_px, cfg.sens, video_hfov, frame_w);
         const float raw_dy = cb::CountsForPixels(dy_px, cfg.sens, video_hfov, frame_w);

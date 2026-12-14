@@ -1,6 +1,8 @@
 #include "engine.hpp"
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 
 #include <winsock2.h>
@@ -18,6 +20,16 @@ int64_t NowMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
                std::chrono::steady_clock::now().time_since_epoch())
         .count();
+}
+
+std::string ExeDir() {
+    char module[MAX_PATH] = {};
+    if (!GetModuleFileNameA(nullptr, module, MAX_PATH)) return {};
+    std::string path(module);
+    const size_t slash = path.find_last_of("\\/");
+    if (slash == std::string::npos) return {};
+    path.resize(slash + 1);
+    return path;
 }
 
 } // namespace
@@ -114,6 +126,49 @@ void Engine::Bind(VideoReceiver* video, cb::MakcuDevice* makcu, cb::ConfigStore*
 
 void Engine::Start() {
     if (running_.load()) return;
+
+    // A stale lock from a previous session must never survive a restart.
+    lock_x_ = false;
+    lock_y_ = false;
+    last_link_ = false;
+    if (makcu_ && makcu_->Connected()) {
+        makcu_->Send(cb::makcu::CmdLockX(0));
+        makcu_->Send(cb::makcu::CmdLockY(0));
+    }
+
+    // ABCurves DLL sits beside the exe. A missing DLL is reported in the UI
+    // instead of preventing the detector/trigger from starting.
+    cb::Config start_cfg = cfg_store_ ? cfg_store_->Snapshot() : cb::DefaultConfig();
+    const std::string profile_path = ExeDir() + "CB.profile";
+    const std::string dll_path = ExeDir() + "abcurves.dll";
+    std::string aim_error;
+    const bool aim_ready =
+        aim_assist_.Init(dll_path, profile_path, start_cfg.aim_model_ms, &aim_error);
+    {
+        std::lock_guard<std::mutex> lock(stats_mu_);
+        stats_.aim_status = aim_assist_.Status();
+        stats_.aim_version = aim_assist_.Version();
+        stats_.profile_status = aim_assist_.ProfileStatus();
+        stats_.profile_embedded = aim_assist_.ProfileIsEmbedded();
+        stats_.aim_model_ms = aim_assist_.ModelMs();
+        stats_.aim_reports = 0;
+        if (!aim_ready) stats_.last_error = aim_error;
+    }
+    was_aim_engaged_ = false;
+
+    have_last_frame_ = false;
+    last_frame_ms_ = 0;
+    last_frame_w_ = 0;
+    last_frame_h_ = 0;
+    last_aim_det_ = Detection{};
+    last_trigger_det_ = Detection{};
+
+    aim_stream_.Clear();
+    aim_stream_.Start([this](int dx, int dy) {
+        if (!makcu_ || !makcu_->Connected()) return false;
+        return makcu_->Send(cb::makcu::CmdMove(dx, dy));
+    });
+
     stop_.store(false);
     running_.store(true);
     fps_window_start_ms_ = NowMs();
@@ -126,6 +181,19 @@ void Engine::Start() {
 void Engine::Stop() {
     stop_.store(true);
     if (thread_.joinable()) thread_.join();
+    aim_stream_.Stop();
+
+    // Stop any injected motion before releasing the physical axes.
+    SetMouseLock(false);
+    aim_assist_.End(NowMs());
+    aim_assist_.Shutdown();
+    was_aim_engaged_ = false;
+    aim_stream_.Clear();
+
+    if (holding_) {
+        if (makcu_) makcu_->Send(cb::makcu::CmdButton(1, 0));
+        holding_ = false;
+    }
     running_.store(false);
 }
 
@@ -137,6 +205,22 @@ EngineStats Engine::Stats() const {
     out.detect_ms = detect_ms_;
     out.bind_ms = bind_ms_;
     return out;
+}
+
+void Engine::SetMouseLock(bool on) {
+    if (!makcu_ || !makcu_->Connected()) {
+        lock_x_ = false;
+        lock_y_ = false;
+        return;
+    }
+
+    if (on) {
+        if (!lock_x_ && makcu_->Send(cb::makcu::CmdLockX(1))) lock_x_ = true;
+        if (!lock_y_ && makcu_->Send(cb::makcu::CmdLockY(1))) lock_y_ = true;
+    } else {
+        if (lock_x_ && makcu_->Send(cb::makcu::CmdLockX(0))) lock_x_ = false;
+        if (lock_y_ && makcu_->Send(cb::makcu::CmdLockY(0))) lock_y_ = false;
+    }
 }
 
 void Engine::Loop() {
@@ -151,6 +235,24 @@ void Engine::Loop() {
         const int delta = static_cast<int>(now - prev_ms);
         prev_ms = now;
         ++loop_window_;
+
+        const bool link = makcu_ && makcu_->Connected();
+        if (link != last_link_) {
+            if (link) {
+                // A fresh link may preserve the device-side lock state.
+                makcu_->Send(cb::makcu::CmdLockX(0));
+                makcu_->Send(cb::makcu::CmdLockY(0));
+                lock_x_ = false;
+                lock_y_ = false;
+            } else {
+                lock_x_ = false;
+                lock_y_ = false;
+                aim_assist_.End(now);
+                aim_stream_.Clear();
+                was_aim_engaged_ = false;
+            }
+            last_link_ = link;
+        }
 
         // Release a held injected click on schedule; never sleep in the loop.
         if (holding_ && now >= release_at_ms_) {
@@ -208,55 +310,120 @@ void Engine::Loop() {
             }
         }
 
-        Detection aim_det;
-        Detection trigger_det;
+        bool fresh_detection = false;
         if (frame && frame->width > 0 && frame->height > 0) {
+            fresh_detection = true;
+            last_frame_w_ = frame->width;
+            last_frame_h_ = frame->height;
+            last_frame_ms_ = now;
+            have_last_frame_ = true;
+
+            Detection fresh_aim;
+            Detection fresh_trigger;
             cb::HsvRange ranges[3];
             int range_count = 0;
             for (const cb::ColorPreset& color : cfg.colors) {
                 if (color.enabled && range_count < 3)
                     ranges[range_count++] = cb::ExpandSv(color.range, cfg.tolerance);
             }
+
             if (range_count > 0) {
                 const auto detect_start = std::chrono::steady_clock::now();
                 if (cfg.mode != 0) {   // aim allowed
                     const RectI aim_roi = FovRect(frame->width, frame->height, cfg.fov_w, cfg.fov_h,
                                                   cfg.fov_off_x, cfg.fov_off_y);
-                    aim_det = Detect(*frame, aim_roi, ranges, range_count, cfg.min_pixels,
-                                     cfg.fov_shape == 1, cfg.detect_gap);
+                    fresh_aim = Detect(*frame, aim_roi, ranges, range_count, cfg.min_pixels,
+                                       cfg.fov_shape == 1, cfg.detect_gap);
                 }
                 if (cfg.mode != 1) {   // trigger allowed: small crosshair box
                     const RectI trig_roi = FovRect(frame->width, frame->height,
                                                    cfg.trigger_fov_w, cfg.trigger_fov_h, 0, 0);
-                    trigger_det = Detect(*frame, trig_roi, ranges, range_count, cfg.min_pixels,
-                                         false, cfg.detect_gap);
+                    fresh_trigger = Detect(*frame, trig_roi, ranges, range_count, cfg.min_pixels,
+                                           false, cfg.detect_gap);
                 }
                 detect_us_window_ += std::chrono::duration<double, std::micro>(
                                          std::chrono::steady_clock::now() - detect_start).count();
             }
+
+            last_aim_det_ = fresh_aim;
+            last_trigger_det_ = fresh_trigger;
         }
 
-        const int frame_w = frame ? frame->width : 0;
-        const int frame_h = frame ? frame->height : 0;
-        const EngineOut out = Decide(cfg, aim_det, trigger_det, binds, frame_w, frame_h, state_, delta);
+        // The video clock and the engine clock are different. Reuse the last
+        // detection between frames, but do not turn a stalled stream into an
+        // invisible target forever.
+        const int64_t frame_age = have_last_frame_ ? (now - last_frame_ms_) : 1000000;
+        Detection aim_det = (frame_age <= 150) ? last_aim_det_ : Detection{};
+        Detection trigger_det = (frame_age <= 50) ? last_trigger_det_ : Detection{};
+        const int frame_w = have_last_frame_ ? last_frame_w_ : 0;
+        const int frame_h = have_last_frame_ ? last_frame_h_ : 0;
 
-        const bool link = makcu_ && makcu_->Connected();
-        if (link && (out.fire || out.has_move)) {
-            if (out.fire && !holding_) HandleFire(cfg, now);
-            if (out.has_move) {
-                makcu_->Send(cb::makcu::CmdMove(out.move_dx, out.move_dy, cfg.aim_segments));
-            }
-            std::lock_guard<std::mutex> lock(stats_mu_);
-            stats_.last_cmd_ms = NowMs();
+        const EngineOut out = Decide(cfg, aim_det, trigger_det, binds, frame_w, frame_h,
+                                     state_, delta, false);
+
+        const bool aim_held = binds.aim_held && cfg.enabled && cfg.mode != 0;
+        cb::AimAssistTuning tuning;
+        tuning.model_ms = cfg.aim_model_ms;
+        tuning.humanize_ms = cfg.aim_humanize_ms;
+        tuning.assist_pct = cfg.aim_assist_pct;
+        tuning.hold_ms = cfg.aim_hold_ms;
+        tuning.latency_ms = cfg.aim_latency_ms;
+        tuning.deadband_px = cfg.aim_deadband_px;
+        tuning.hysteresis_px = cfg.aim_hysteresis_px;
+        tuning.max_step = cfg.aim_max_step;
+        tuning.sens = cfg.sens;
+        tuning.lock_mouse = cfg.aim_lock_mouse;
+
+        if (aim_assist_.Ready() && !aim_assist_.Engaged() &&
+            aim_assist_.ModelMs() != cfg.aim_model_ms) {
+            std::string model_error;
+            aim_assist_.EnsureModel(cfg.aim_model_ms, &model_error);
         }
+
+        if (fresh_detection) {
+            cb::AimObservation observation;
+            observation.found = out.aim_found;
+            observation.error_x_px = out.aim_error_px_x;
+            observation.error_y_px = out.aim_error_px_y;
+            observation.frame_w = frame_w;
+            observation.frame_h = frame_h;
+            observation.video_hfov_deg = out.aim_video_hfov_deg;
+            observation.capture_ms = now;
+            observation.receipt_ms = now;
+            aim_assist_.Observe(observation, now, aim_held, tuning);
+        }
+        aim_assist_.Tick(now, aim_held, tuning);
+
+        // Lock before queueing new reports so the physical axes are quiet
+        // before the first injected count can reach the game.
+        SetMouseLock(aim_assist_.LockWanted());
+        aim_assist_.Pump(now, aim_stream_.Pending(), tuning,
+                         [this](std::int64_t due_ms, int dx, int dy) {
+                             aim_stream_.PushAt(due_ms, dx, dy);
+                         });
+
+        const bool aim_engaged = aim_assist_.Engaged();
+        if (was_aim_engaged_ && !aim_engaged) aim_stream_.Clear();
+        was_aim_engaged_ = aim_engaged;
+
+        if (link && out.fire && !holding_) HandleFire(cfg, now);
 
         // In trigger-only mode the crosshair detection is the useful target to
         // show on the monitor; otherwise the aim detection is the main one.
         const Detection& shown = (cfg.mode == 0) ? trigger_det : aim_det;
-        UpdateStats(now, new_frame, shown, trigger_det, binds, cfg.enabled);
+        UpdateStats(now, new_frame, shown, trigger_det, binds, cfg.enabled,
+                    aim_assist_.Engaged(), aim_assist_.AssistActive(),
+                    aim_assist_.DeadbandActive(), aim_assist_.Weight(),
+                    lock_x_ || lock_y_, aim_stream_.Sent());
 
         if (!new_frame) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
+
+    aim_stream_.Clear();
+    SetMouseLock(false);
+    aim_assist_.End(NowMs());
+    aim_assist_.Shutdown();
+    was_aim_engaged_ = false;
 
     // Never leave the injected button held if the thread stops mid-click.
     if (holding_) {
@@ -286,7 +453,9 @@ void Engine::HandleFire(const cb::Config& cfg, int64_t now_ms) {
 }
 
 void Engine::UpdateStats(int64_t now_ms, bool frame_seen, const Detection& det,
-                         const Detection& trig, const BindState& binds, bool enabled) {
+                         const Detection& trig, const BindState& binds, bool enabled,
+                         bool aim_engaged, bool aim_assisted, bool aim_deadband,
+                         float aim_weight, bool mouse_locked, uint64_t aim_reports) {
     std::lock_guard<std::mutex> lock(stats_mu_);
     if (frame_seen) {
         ++stats_.frames;
@@ -306,6 +475,21 @@ void Engine::UpdateStats(int64_t now_ms, bool frame_seen, const Detection& det,
     stats_.aim_held = binds.aim_held;
     stats_.trigger_held = binds.trigger_held;
     stats_.bot_enabled = enabled;
+    stats_.aim_engaged = aim_engaged;
+    stats_.aim_assisted = aim_assisted;
+    stats_.aim_deadband = aim_deadband;
+    stats_.aim_weight = aim_weight;
+    stats_.mouse_locked = mouse_locked;
+    stats_.aim_reports = aim_reports;
+    stats_.aim_model_ms = aim_assist_.ModelMs();
+
+    const std::string& aim_status = aim_assist_.Status();
+    if (stats_.aim_status != aim_status) stats_.aim_status = aim_status;
+    const std::string& aim_version = aim_assist_.Version();
+    if (stats_.aim_version != aim_version) stats_.aim_version = aim_version;
+    const std::string& profile_status = aim_assist_.ProfileStatus();
+    if (stats_.profile_status != profile_status) stats_.profile_status = profile_status;
+    stats_.profile_embedded = aim_assist_.ProfileIsEmbedded();
 
     if (now_ms - fps_window_start_ms_ >= 1000) {
         fps_ = static_cast<int>(fps_window_frames_);

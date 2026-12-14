@@ -13,6 +13,14 @@ void RunConfigTests() {
     CHECK(d.source_game_width == 0);                // full game width by default
     CHECK(d.trigger_fov_w == 32 && d.trigger_fov_h == 32);
     CHECK(d.detect_gap == 2);                       // bridge small JPEG outline gaps
+    CHECK(d.aim_humanize_ms == 40);                 // assisted lock fades over 40 ms
+    CHECK(d.aim_assist_pct == 35);                  // conservative overall assistance
+    CHECK(d.aim_hold_ms == 80);                     // survive a short target loss
+    CHECK(d.aim_lock_mouse);                        // lock physical axes while assisting
+    CHECK(d.aim_model_ms == 16);                    // default embedded ABCurves model
+    CHECK(d.aim_latency_ms == 100);                 // dual-PC pipeline estimate
+    CHECK(d.aim_deadband_px > 1.9f && d.aim_deadband_px < 2.1f);
+    CHECK(d.aim_hysteresis_px > 5.9f && d.aim_hysteresis_px < 6.1f);
     CHECK(d.colors[0].enabled && d.colors[1].enabled && d.colors[2].enabled);
     CHECK(d.aim_bind.kind == 1 && d.aim_bind.key == 2);
     CHECK(d.toggle_bind.mode == 1);
@@ -29,6 +37,14 @@ void RunConfigTests() {
     in.source_game_width = 128;
     in.trigger_fov_w = 24; in.trigger_fov_h = 40;
     in.detect_gap = 5;
+    in.aim_humanize_ms = 120;
+    in.aim_assist_pct = 22;
+    in.aim_hold_ms = 150;
+    in.aim_lock_mouse = false;
+    in.aim_model_ms = 32;
+    in.aim_latency_ms = 85;
+    in.aim_deadband_px = 2.5f;
+    in.aim_hysteresis_px = 7.5f;
     CHECK(cb::ConfigSave(kPath, in));
 
     cb::Config out;
@@ -41,6 +57,14 @@ void RunConfigTests() {
     CHECK(out.source_game_width == 128);
     CHECK(out.trigger_fov_w == 24 && out.trigger_fov_h == 40);
     CHECK(out.detect_gap == 5);
+    CHECK(out.aim_humanize_ms == 120);
+    CHECK(out.aim_assist_pct == 22);
+    CHECK(out.aim_hold_ms == 150);
+    CHECK(!out.aim_lock_mouse);
+    CHECK(out.aim_model_ms == 32);
+    CHECK(out.aim_latency_ms == 85);
+    CHECK(out.aim_deadband_px > 2.4f && out.aim_deadband_px < 2.6f);
+    CHECK(out.aim_hysteresis_px > 7.4f && out.aim_hysteresis_px < 7.6f);
     std::remove(kPath);
 
     cb::ConfigStore store(cb::DefaultConfig());
@@ -67,6 +91,8 @@ void RunConfigTests() {
         std::ofstream bad_file("test_bad.ini");
         bad_file << "mode=9\ndecode_scale=99\nport=70000\nsens=-1\nfov_w=-5\nmin_pixels=0\n"
                     "detect_gap=99\n"
+                    "aim_humanize_ms=999\naim_assist_pct=-5\naim_hold_ms=9999\naim_lock_mouse=2\n"
+                    "aim_model_ms=17\naim_latency_ms=900\naim_deadband_px=80\naim_hysteresis_px=1\n"
                     "source=7\nbaud=123\nsource_game_width=99999\ntrigger_fov_w=0\ntrigger_fov_h=-9\n"
                     "color0=1,350,10,120,-5,0,200\n";
         bad_file.close();
@@ -78,6 +104,10 @@ void RunConfigTests() {
         CHECK(bad.source_game_width == bad.game_width);   // crop cannot exceed the game
         CHECK(bad.trigger_fov_w >= 1 && bad.trigger_fov_h >= 1);
         CHECK(bad.detect_gap >= 0 && bad.detect_gap <= 12);
+        CHECK(bad.aim_humanize_ms == 250 && bad.aim_assist_pct == 0);
+        CHECK(bad.aim_hold_ms == 500 && bad.aim_lock_mouse);
+        CHECK(bad.aim_model_ms == 16 && bad.aim_latency_ms == 300);
+        CHECK(bad.aim_deadband_px == 80.0f && bad.aim_hysteresis_px == 80.0f);
         CHECK(bad.colors[0].range.h_low <= bad.colors[0].range.h_high);
         CHECK(bad.colors[0].range.s_high <= 100.0f && bad.colors[0].range.v_high <= 100.0f);
         std::remove("test_bad.ini");

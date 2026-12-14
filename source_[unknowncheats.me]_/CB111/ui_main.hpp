@@ -967,25 +967,35 @@ namespace UIRenderer {
         const cb::Config base = cfg;   // snapshot before edits, for the delta commit
         bool changed = false;
 
-        Section(layout, "Aim", 82);
+        const float gap = Px(28);
+        const float half = (layout.right - layout.left - gap) * 0.5f;
+        Layout left = layout;
+        left.right = layout.left + half;
+        left.control = left.left + Px(118);
+        Layout right = layout;
+        right.left = left.right + gap;
+        right.control = right.left + Px(118);
+        right.right = layout.right;
 
-        if (FloatRow(layout, "Sensitivity", "Sens", 124, cfg.sens, 0.01f, 2.0f, "%.3f"))
+        Section(left, "Aim", 82);
+
+        if (FloatRow(left, "Sensitivity", "Sens", 124, cfg.sens, 0.01f, 2.0f, "%.3f"))
             changed = true;
 
-        RowLabel(layout, "Resolution", 164);
+        RowLabel(left, "Resolution", 164);
         int preset = -1;
         for (int i = 0; i < cb::kAimPresetCount; ++i)
             if (cb::kAimPresets[i].width == cfg.game_width) preset = i;
         if (preset < 0) preset = 0;
-        if (ComboField(layout, "Resolution", 164, preset, AimPresetNames(), cb::kAimPresetCount)) {
+        if (ComboField(left, "Resolution", 164, preset, AimPresetNames(), cb::kAimPresetCount)) {
             cfg.game_width = cb::kAimPresets[preset].width;
             cfg.hfov = cb::kAimPresets[preset].hfov;
             changed = true;
         }
 
-        if (FloatRow(layout, "Horizontal FOV", "Hfov", 204, cfg.hfov, 60.0f, 120.0f, "%.1f°"))
+        if (FloatRow(left, "Horizontal FOV", "Hfov", 204, cfg.hfov, 60.0f, 120.0f, "%.1f°"))
             changed = true;
-        if (SliderRow(layout, "Video covers", "SourceGameW", 244, cfg.source_game_width,
+        if (SliderRow(left, "Video covers", "SourceGameW", 244, cfg.source_game_width,
                       0, cfg.game_width, "%d px"))
             changed = true;
         {
@@ -994,34 +1004,96 @@ namespace UIRenderer {
                                         ? cfg.hfov * static_cast<float>(cover_px) /
                                               static_cast<float>(cfg.game_width)
                                         : 0.0f;
-            ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(274)));
-            ImGui::TextColored(UITheme::kMuted,
-                               "Covers %d game px = %.1f° horizontal. 0 = full game; 128 = a 128 px crop.",
+            ImGui::SetCursorScreenPos(ImVec2(left.left, left.origin.y + Px(274)));
+            ImGui::TextColored(UITheme::kMuted, "Covers %d px = %.1f° · 0 = full game",
                                cover_px, cover_deg);
         }
-        if (SliderRow(layout, "Smoothing", "Smooth", 308, cfg.aim_smoothing, 0, 100, "%d"))
+        if (SliderRow(left, "Max step", "MaxStep", 308, cfg.aim_max_step, 1, 500, "%d ct"))
             changed = true;
-        if (SliderRow(layout, "Max step", "MaxStep", 348, cfg.aim_max_step, 1, 500, "%d ct"))
+
+        RowLabel(left, "Model", 348);
+        const char* models[] = { "8 ms", "16 ms", "32 ms" };
+        int model_index = cfg.aim_model_ms == 8 ? 0 : (cfg.aim_model_ms == 32 ? 2 : 1);
+        if (ComboField(left, "Model", 348, model_index, models, 3)) {
+            cfg.aim_model_ms = model_index == 0 ? 8 : (model_index == 2 ? 32 : 16);
             changed = true;
-        if (SliderRow(layout, "Segments", "Segments", 388, cfg.aim_segments, 0, 32, "%d"))
+        }
+        if (SliderRow(left, "Latency comp.", "Latency", 388, cfg.aim_latency_ms,
+                      0, 300, "%d ms"))
             changed = true;
-        ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(420)));
+        if (SliderRow(left, "Humanize", "Humanize", 428, cfg.aim_humanize_ms,
+                      10, 250, "%d ms"))
+            changed = true;
+        if (SliderRow(left, "Assist", "Assist", 468, cfg.aim_assist_pct,
+                      0, 100, "%d%%"))
+            changed = true;
+        if (SliderRow(left, "Target hold", "Hold", 508, cfg.aim_hold_ms,
+                      0, 500, "%d ms"))
+            changed = true;
+        if (ToggleRow(left, "Lock axes", "Lock", 548, cfg.aim_lock_mouse))
+            changed = true;
+
+        ImGui::SetCursorScreenPos(ImVec2(left.left, left.origin.y + Px(584)));
         ImGui::TextColored(UITheme::kMuted,
-                           "Segments > 0 lets the MAKCU split each step: smoother aim, same counts.");
+                           "Latency predicts the target at execution time.");
+        ImGui::SetCursorScreenPos(ImVec2(left.left, left.origin.y + Px(602)));
+        ImGui::TextColored(UITheme::kMuted,
+                           "Assist fades over Humanize, then manual input resumes.");
 
-        Section(layout, "Aim FOV box (video pixels)", 450);
-        if (StepperRow(layout, "Width", "FovW", 492, cfg.fov_w, 1, 720, "px")) changed = true;
-        if (StepperRow(layout, "Height", "FovH", 532, cfg.fov_h, 1, 720, "px")) changed = true;
-        if (SliderRow(layout, "Offset X", "OffX", 572, cfg.fov_off_x, -720, 720, "%d")) changed = true;
-        if (SliderRow(layout, "Offset Y", "OffY", 612, cfg.fov_off_y, -720, 720, "%d")) changed = true;
+        Section(right, "Target filtering", 82);
+        if (FloatRow(right, "Deadband", "Deadband", 124, cfg.aim_deadband_px,
+                     0.0f, 50.0f, "%.1f px")) {
+            if (cfg.aim_hysteresis_px < cfg.aim_deadband_px)
+                cfg.aim_hysteresis_px = cfg.aim_deadband_px;
+            changed = true;
+        }
+        if (FloatRow(right, "Hysteresis", "Hysteresis", 164, cfg.aim_hysteresis_px,
+                     cfg.aim_deadband_px, 100.0f, "%.1f px"))
+            changed = true;
+        ImGui::SetCursorScreenPos(ImVec2(right.left, right.origin.y + Px(204)));
+        ImGui::TextColored(UITheme::kMuted, "Stop inside deadband; resume outside hysteresis.");
+        ImGui::SetCursorScreenPos(ImVec2(right.left, right.origin.y + Px(220)));
+        ImGui::TextColored(UITheme::kMuted, "Hysteresis is clamped to at least the deadband.");
 
-        RowLabel(layout, "Shape", 652);
+        Section(right, "Aim FOV box (video pixels)", 254);
+        if (StepperRow(right, "Width", "FovW", 296, cfg.fov_w, 1, 720, "px")) changed = true;
+        if (StepperRow(right, "Height", "FovH", 336, cfg.fov_h, 1, 720, "px")) changed = true;
+        if (SliderRow(right, "Offset X", "OffX", 376, cfg.fov_off_x, -720, 720, "%d")) changed = true;
+        if (SliderRow(right, "Offset Y", "OffY", 416, cfg.fov_off_y, -720, 720, "%d")) changed = true;
+
+        RowLabel(right, "Shape", 456);
         const char* shapes[] = { "Square", "Circle" };
         int shape = cfg.fov_shape;
-        if (ComboField(layout, "Shape", 652, shape, shapes, 2)) {
+        if (ComboField(right, "Shape", 456, shape, shapes, 2)) {
             cfg.fov_shape = shape;
             changed = true;
         }
+
+        Section(right, "Planner status", 508);
+        const EngineStats engine = ctx.engine ? ctx.engine->Stats() : EngineStats{};
+        char line[192];
+        ImGui::SetCursorScreenPos(ImVec2(right.left, right.origin.y + Px(546)));
+        ImGui::TextColored(UITheme::kMuted, "%.96s",
+                           engine.aim_version.empty() ? "ABCurves: not loaded"
+                                                      : engine.aim_version.c_str());
+        ImGui::SetCursorScreenPos(ImVec2(right.left, right.origin.y + Px(566)));
+        std::snprintf(line, sizeof(line), "Model %d ms · %s", engine.aim_model_ms,
+                      engine.profile_embedded ? "embedded profile" : "CB.profile");
+        ImGui::TextColored(UITheme::kMuted, "%s", line);
+        ImGui::SetCursorScreenPos(ImVec2(right.left, right.origin.y + Px(586)));
+        std::snprintf(line, sizeof(line), "State %s · %s · weight %.0f%%",
+                      engine.aim_engaged ? "engaged" : "idle",
+                      engine.aim_assisted ? "assisting"
+                                          : (engine.aim_deadband ? "deadband" : "manual"),
+                      engine.aim_weight * 100.0f);
+        ImGui::TextColored(engine.aim_engaged ? UITheme::kText : UITheme::kMuted, "%s", line);
+        ImGui::SetCursorScreenPos(ImVec2(right.left, right.origin.y + Px(606)));
+        std::snprintf(line, sizeof(line), "%llu reports sent · %s",
+                      static_cast<unsigned long long>(engine.aim_reports),
+                      engine.mouse_locked ? "axes locked" : "axes free");
+        ImGui::TextColored(UITheme::kMuted, "%s", line);
+        ImGui::SetCursorScreenPos(ImVec2(right.left, right.origin.y + Px(626)));
+        ImGui::TextColored(UITheme::kMuted, "%.96s", engine.aim_status.c_str());
 
         if (changed) ctx.cfg->UpdateDelta(base, cfg);
     }
@@ -1127,6 +1199,14 @@ namespace UIRenderer {
         ImGui::TextColored(UITheme::kMuted, "Binds: Aim %s · Trigger %s · Master %s",
                            BindText(cfg.aim_bind).c_str(), BindText(cfg.trigger_bind).c_str(),
                            BindText(cfg.toggle_bind).c_str());
+        ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(326)));
+        ImGui::TextColored(UITheme::kMuted,
+                           "ABCurves %d ms · %s · assist %.0f%% · %llu reports · %.72s",
+                           engine.aim_model_ms,
+                           engine.aim_engaged ? "engaged" : "idle",
+                           engine.aim_weight * 100.0f,
+                           static_cast<unsigned long long>(engine.aim_reports),
+                           engine.aim_status.c_str());
 
         Section(layout, "Receiver frame and bot view", 342);
         const float top = layout.origin.y + Px(382);

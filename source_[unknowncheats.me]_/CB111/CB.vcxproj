@@ -59,7 +59,8 @@
       <PreprocessorDefinitions>NDEBUG;_CONSOLE;_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpp20</LanguageStandard>
-      <AdditionalIncludeDirectories>imgui;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <LanguageStandard_C>stdc11</LanguageStandard_C>
+      <AdditionalIncludeDirectories>imgui;third_party\abcurves_lib;third_party\abcurves_lib\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <RuntimeLibrary>MultiThreadedDLL</RuntimeLibrary>
     </ClCompile>
     <Link>
@@ -68,6 +69,12 @@
       <AdditionalDependencies>d3d11.lib;dxgi.lib;d3dcompiler.lib;ws2_32.lib;windowscodecs.lib;ole32.lib;setupapi.lib;winmm.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <UACExecutionLevel>RequireAdministrator</UACExecutionLevel>
     </Link>
+    <PostBuildEvent>
+      <Command>copy /Y "$(ProjectDir)third_party\abcurves_lib\abcurves.dll" "$(OutDir)abcurves.dll"
+copy /Y "%SystemRoot%\System32\msvcp140.dll" "$(OutDir)msvcp140.dll"
+copy /Y "%SystemRoot%\System32\vcruntime140.dll" "$(OutDir)vcruntime140.dll"
+copy /Y "%SystemRoot%\System32\vcruntime140_1.dll" "$(OutDir)vcruntime140_1.dll"</Command>
+    </PostBuildEvent>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
     <ClCompile>
@@ -78,7 +85,8 @@
       <PreprocessorDefinitions>NDEBUG;_CONSOLE;_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpp20</LanguageStandard>
-      <AdditionalIncludeDirectories>imgui;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <LanguageStandard_C>stdc11</LanguageStandard_C>
+      <AdditionalIncludeDirectories>imgui;third_party\abcurves_lib;third_party\abcurves_lib\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
     </ClCompile>
     <Link>
@@ -87,6 +95,12 @@
       <AdditionalDependencies>d3d11.lib;dxgi.lib;d3dcompiler.lib;ws2_32.lib;windowscodecs.lib;ole32.lib;setupapi.lib;winmm.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <UACExecutionLevel>RequireAdministrator</UACExecutionLevel>
     </Link>
+    <PostBuildEvent>
+      <Command>copy /Y "$(ProjectDir)third_party\abcurves_lib\abcurves.dll" "$(OutDir)abcurves.dll"
+copy /Y "%SystemRoot%\System32\msvcp140.dll" "$(OutDir)msvcp140.dll"
+copy /Y "%SystemRoot%\System32\vcruntime140.dll" "$(OutDir)vcruntime140.dll"
+copy /Y "%SystemRoot%\System32\vcruntime140_1.dll" "$(OutDir)vcruntime140_1.dll"</Command>
+    </PostBuildEvent>
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="main.cpp" />
@@ -94,6 +108,11 @@
     <ClCompile Include="detector.cpp" />
     <ClCompile Include="engine.cpp" />
     <ClCompile Include="engine_core.cpp" />
+    <ClCompile Include="aim_assist.cpp" />
+    <ClCompile Include="abcurves_lib.cpp" />
+    <ClCompile Include="abcurves_session.cpp" />
+    <ClCompile Include="assist_fade.cpp" />
+    <ClCompile Include="aim_stream.cpp" />
     <ClCompile Include="makcu.cpp" />
     <ClCompile Include="video.cpp" />
     <ClCompile Include="imgui\imgui.cpp" />
@@ -104,6 +123,11 @@
     <ClCompile Include="imgui\backends\imgui_impl_dx11.cpp" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="abcurves_lib.hpp" />
+    <ClInclude Include="abcurves_session.hpp" />
+    <ClInclude Include="aim_assist.hpp" />
+    <ClInclude Include="assist_fade.hpp" />
+    <ClInclude Include="aim_stream.hpp" />
     <ClInclude Include="bind_tracker.hpp" />
     <ClInclude Include="capture_overlay.hpp" />
     <ClInclude Include="config.hpp" />

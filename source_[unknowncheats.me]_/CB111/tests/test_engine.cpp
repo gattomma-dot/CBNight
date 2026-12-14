@@ -1,4 +1,7 @@
 #include "../engine.hpp"
+
+#include <cmath>
+
 #include "test_util.hpp"
 
 static Detection Det(float cx, float cy) {
@@ -79,6 +82,28 @@ void RunEngineTests() {
         int full_dx = Decide(full, Det(70, 64), none, b, 128, 128, a, 16).move_dx;
         int crop_dx = Decide(crop, Det(70, 64), none, b, 128, 128, b2, 16).move_dx;
         CHECK(full_dx > crop_dx * 10);
+    }
+    {   // humanizer input: raw counts, independent of the smoothing slider
+        EngineState st; BindState b{true, false};
+        cb::Config c = cfg; c.aim_smoothing = 100;
+        EngineOut o = Decide(c, Det(1060, 540), none, b, 1920, 1080, st, 16, false);
+        CHECK(o.aim_found);
+        CHECK(o.aim_error_x > 0.0f && std::fabs(o.aim_error_y) < 1e-4f);
+        CHECK(!o.has_move && !o.fire);
+        CHECK(st.residual_x == 0.0f && st.residual_y == 0.0f);
+
+        EngineState st2;
+        cb::Config c2 = cfg; c2.aim_smoothing = 0;
+        EngineOut o2 = Decide(c2, Det(1060, 540), none, b, 1920, 1080, st2, 16, false);
+        CHECK(std::fabs(o.aim_error_x - o2.aim_error_x) < 1e-4f);
+    }
+    {   // humanizer input keeps the vertical sign
+        EngineState st; BindState b{true, false};
+        EngineOut up = Decide(cfg, Det(960, 500), none, b, 1920, 1080, st, 16, false);
+        EngineState st2;
+        EngineOut down = Decide(cfg, Det(960, 580), none, b, 1920, 1080, st2, 16, false);
+        CHECK(up.aim_error_y < 0.0f);
+        CHECK(down.aim_error_y > 0.0f);
     }
     {   // disabled config never fires or moves
         cb::Config off = cfg; off.enabled = false;

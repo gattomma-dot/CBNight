@@ -19,6 +19,10 @@ void RunMakcuProtoTests() {
     CHECK(cb::makcu::CmdButtonsStream(0, 0) == "km.buttons(0)\r\n");
     CHECK(cb::makcu::CmdEcho(0) == "km.echo(0)\r\n");
     CHECK(cb::makcu::CmdVersion() == "km.version()\r\n");
+    CHECK(cb::makcu::CmdLockX(1) == "km.lock_mx(1)\r\n");
+    CHECK(cb::makcu::CmdLockX(0) == "km.lock_mx(0)\r\n");
+    CHECK(cb::makcu::CmdLockY(1) == "km.lock_my(1)\r\n");
+    CHECK(cb::makcu::CmdLockY(0) == "km.lock_my(0)\r\n");
 
     {   // bare mask byte
         cb::makcu::ButtonMaskParser p; uint8_t m = 0;

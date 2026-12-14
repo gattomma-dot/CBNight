@@ -42,8 +42,20 @@ struct Config {
     int game_width = 1920;
     int source_game_width = 0;    // game px covered by the video width; 0 = full game
     int aim_smoothing = 35;
-    int aim_max_step = 60;        // counts per axis per frame
-    int aim_segments = 0;
+    int aim_max_step = 60;        // counts per axis per 1 ms report
+    int aim_segments = 0;         // legacy, ignored by firmware V4
+
+    // Assisted aim: a five-point Bezier fades from full help to free input.
+    int aim_humanize_ms = 40;     // 10..250 ms decay window
+    int aim_assist_pct = 35;      // overall assistance gain, 0..100
+    int aim_hold_ms = 80;         // keep the engagement through a short loss
+    bool aim_lock_mouse = true;   // km.lock_mx/my while assistance is active
+
+    // ABCurves native planner.
+    int aim_model_ms = 16;        // embedded model: 8, 16 or 32 ms
+    int aim_latency_ms = 100;     // estimated detection-to-execution latency
+    float aim_deadband_px = 2.0f; // stop pursuing inside this radius
+    float aim_hysteresis_px = 6.0f; // resume only outside this radius
 
     // Aim FOV box (video pixels)
     int fov_w = 160, fov_h = 160;

@@ -21,6 +21,9 @@ ever sends **relative** moves (`km.move`); absolute positioning is never used.
 - Visual Studio 2022 with the v143 toolset (MSVC 14.4x)
 - Windows SDK 10 (WIC, Winsock)
 - OBS on PC1, MAKCU flashed with the `km.` serial protocol firmware
+- ABCurves-Lib **1.5.1** native DLL, vendored in
+  `source_[unknowncheats.me]_\CB111\third_party\abcurves_lib\abcurves.dll`
+  (MIT, see `LICENSE`/`NOTICE` there). No Python, NumPy, SciPy or Numba.
 
 ## Build
 
@@ -30,14 +33,16 @@ ever sends **relative** moves (`km.move`); absolute positioning is never used.
   /p:Configuration=Release /p:Platform=x64 /m /v:m /nologo
 ```
 
-Output: `source_[unknowncheats.me]_\CB111\x64\Release\CB.exe` (requires elevation,
-as the original project did).
+Output: `source_[unknowncheats.me]_\CB111\x64\Release\CB.exe`. The post-build step
+copies `abcurves.dll` and the three MSVC runtime DLLs (`msvcp140.dll`,
+`vcruntime140.dll`, `vcruntime140_1.dll`) beside it.
 
 ## Run
 
-`CB.exe` runs on **PC2**, not on the OBS/game PC. Build it here, then copy
-`source_[unknowncheats.me]_\CB111\x64\Release\CB.exe` to PC2 (next to `cb.bat` if
-you use the launcher there). `CB.ini` is created next to the executable on PC2.
+`CB.exe` runs on **PC2**, not on the OBS/game PC. Build it here, then copy the whole
+`source_[unknowncheats.me]_\CB111\x64\Release` folder (or at least `CB.exe`,
+`abcurves.dll` and the three runtime DLLs) to PC2. `CB.ini` and `CB.profile` are
+optional and live next to the executable on PC2.
 
 Double-click `cb.bat` in the repo root (or run it from a terminal). It starts the
 built executable; Windows shows the UAC prompt because `CB.exe`'s manifest requests
@@ -50,10 +55,13 @@ not been built yet, the script prints the build command instead of failing silen
 cmd /c "E:\Colorbot\source_[unknowncheats.me]_\CB111\tests\run.bat"
 ```
 
-Pure, Windows-free units are covered: HSV presets, JPEG datagram reassembly, config
-persistence and validation, Valorant presets/aim math, the FOV detector, the MAKCU
-protocol (framed masks including `0x0A`/`0x0D`, V4 result-only `km.isdown` replies,
-reply draining) and the aim/trigger decision core. The last run: **152 checks,
+Pure units are covered without Windows: HSV presets, JPEG datagram reassembly,
+config persistence and validation, Valorant presets/aim math, the FOV detector,
+the MAKCU protocol (framed masks including `0x0A`/`0x0D`, V4 result-only
+`km.isdown` replies, reply draining), the aim/trigger decision core, and the
+ABCurves layer (DLL load/ABI/model 8/16/32, profile fallback, native planner
+smoke test, five-point fade, deadband/hysteresis, latency and camera-motion
+compensation, and the 1 kHz report scheduler). The last run: **809 checks,
 0 failures**.
 
 ## Configuration
@@ -68,6 +76,13 @@ enabled and matched simultaneously.
 `Tolerance` widens the saturation/value bounds of every preset (not the hue band).
 A value around `20–30` recovers the blended outline edges left by JPEG 4:2:0 chroma
 subsampling and OBS scaling; `0` keeps the raw preset ranges.
+
+Assisted aim defaults: ABCurves **16 ms** model, **100 ms** latency compensation,
+**2 px** deadband / **6 px** hysteresis, **40 ms** humanize fade, **35%** assist,
+**80 ms** target hold, physical axes locked while assistance is active. These are
+the `aim_model_ms`, `aim_latency_ms`, `aim_deadband_px`, `aim_hysteresis_px`,
+`aim_humanize_ms`, `aim_assist_pct`, `aim_hold_ms` and `aim_lock_mouse` keys in
+`CB.ini`; the Aim tab exposes the same values.
 
 `Join gaps` (Main tab) bridges small holes in a thin outline before the pixels are
 grouped into components. The value is a radius in decoded video pixels: `2` (the
@@ -198,7 +213,7 @@ The only navigation is the icon rail on the left; the header shows the page name
 | Main | master enable, mode (trigger/aim/both), three HSV presets with live swatches and `Pick` eyedropper, color tolerance (S/V), min pixels, join gaps |
 | Monitor | live packets/FPS/age, skipped/incomplete/bad decode counters, aim+trigger targets and centroids, engine loop/detect/binds timing, bot/aim/trigger inputs, MAKCU button mask, received frame and bot view |
 | Trigger | weapon preset (cooldown/hold), cooldown, hold, random jitter, click count, trigger FOV width/height, test click |
-| Aim | sensitivity, resolution preset, hFOV, video coverage (full game or crop), smoothing, max step (counts), segments, aim FOV size/offset/shape |
+| Aim | sensitivity, resolution preset, hFOV, video coverage, max step, ABCurves model (8/16/32 ms), latency compensation, humanize fade, assist %, target hold, axis lock, deadband/hysteresis, aim FOV size/offset/shape, planner status |
 | Video | source, bind IP, port, decode scale, Apply/Disconnect, live stats with coverage °, preview with aim+trigger FOV and crosshair, eyedropper |
 | Makcu | port/baud, connect, status, live button mask, test move/click |
 | Binds | aim, trigger and master toggle rows with Hold/Toggle and capture |
@@ -214,14 +229,63 @@ trip), so it no longer stalls the aim loop. The Monitor's `loop`/`detect ms/s`/
 Default binds: aim **MB2 hold**, trigger **MB1 hold**, master **MB5 toggle**.
 `Insert` hides/shows the menu.
 
-### Aim math
+### Assisted aim: native ABCurves planner
 
-Valorant turns `0.07 × sensitivity` degrees per mouse count. The pixel offset is
-converted using the angular span of the video: for a full frame that span is `hFOV`;
-for an OBS crop set **Aim → Video covers** to the number of game pixels across the
-video (e.g. `320` for a 320 px crop of a 1920 px game, giving `103 × 320 / 1920°`).
-The delta is divided by `smoothing / 100 + 1`, accumulated fractionally, and only
-then clamped to `± max step` counts.
+CB no longer generates its own S-curve trajectory. The 1.5.1 Windows DLL is loaded
+with `LoadLibraryW`/`GetProcAddress` (no import library), the selected embedded
+model is loaded once, and each engagement creates a fresh planner +
+`SegmentController`. The Renderer is kept alive across engagements and reset with
+the engagement seed; a five-point Bezier only scales the **assistance weight** while
+the native planner supplies the trajectory.
+
+- **Model** (Aim tab): 8, 16 (default) or 32 ms. The value selects the learned
+  commitment horizon; it does not change the 1 kHz output cadence. A model change
+  is deferred until the current engagement ends.
+- **Latency compensation** (0–300 ms, default 100): target motion is estimated from
+  consecutive frames and projected forward by this amount. Known injected movement
+  is added back before estimating velocity, so the assist's own camera motion is
+  not mistaken for a moving target.
+- **Deadband / hysteresis** (default 2 / 6 px): inside the deadband, pursuit is
+  paused with an explicit `UNAVAILABLE` observation; it resumes only outside the
+  larger hysteresis radius. This suppresses detector jitter around the crosshair.
+- **Humanize** (10–250 ms, default 40): the assist weight fades from 1 to 0 over the
+  engagement. `km.lock_mx/my` is held while the weight is nonzero and released when
+  the fade completes, so manual input returns.
+- **Assist** (0–100%, default 35): overall multiplier applied to the Renderer's
+  native reports. `0` disables assisted aim.
+- **Target hold** (0–500 ms, default 80): keeps the engagement through a short
+  detection gap; releasing the aim bind ends it immediately.
+
+One engagement persists while the target stays in the FOV. The planner is not reset
+per frame and the Renderer is not rebuilt; committed segments are requested just in
+time, one at a time, which preserves the relative-origin window required by
+`ABC_TARGET_RELATIVE`. Frames are re-based onto the controller's own virtual clock:
+pulling a segment advances that clock by up to one model horizon, so a raw wall-clock
+timestamp from the next frame can be older than the controller and would be rejected
+as stale (or, if ahead, keep the observation pending for that whole gap). Treating
+each fresh frame as current on the planner clock avoids both; the real
+capture-to-execution latency is carried by the pixel-space predictor above. After the
+fade completes, the engagement stays alive while the target is visible, but no
+further observations are submitted until the bind is released or the target is lost.
+
+The target error is converted from decoded video pixels to common angular counts
+with a crop-aware horizontal FOV and a yaw-first perspective decomposition; vertical
+FOV is derived from the frame aspect. Common counts become native mouse counts with
+Valorant's `0.07 × sensitivity` degrees/count. ABCurves uses X-right/Y-up, so Y is
+negated only at the final `km.move` boundary. `aim_max_step` clamps each axis of each
+1 ms report.
+
+The Renderer needs exactly 256 signed int16 native-count reports:
+`CB.profile` = 4-byte `CBP1`, uint16 version `1`, uint16 count `256`, then 256
+little-endian `(dx,dy)` pairs. A missing or malformed file falls back to a bundled
+representative 256-report sample and the Aim tab reports which profile is active.
+This sample is a placeholder, not a measurement of the user's mouse; supplying
+`CB.profile` from the actual device is recommended.
+
+If the Renderer call fails, CB falls back to Planner Only conversion with a
+fractional-count accumulator, so an assist never becomes a hard jump or stops the
+engine. The DLL is required for assisted aim; without it the detector, trigger and
+UI still start and the Aim tab shows `ABCurves: cannot load abcurves.dll`.
 
 ### Detection pipeline
 
@@ -274,16 +338,27 @@ times under live traffic to cover the UI's `Apply`/`Disconnect` path.
 
 ## Verification results
 
-Verified on this machine (no MAKCU on hand, so the hardware items stay open):
+Verified on this machine (PC2 + MAKCU + OBS hardware validation is still pending;
+`CB.exe` was deliberately not run on the development/OBS PC):
 
-- `tests\run.bat`: **162 checks, 0 failures**.
-- Release build: clean, no warnings.
+- `tests\run.bat`: **809 checks, 0 failures**.
+- Release build: clean, no warnings; `abcurves.dll` and the MSVC runtime DLLs are
+  copied to `x64\Release`.
 - `tools\run_video_check.bat`: **187 frames in 3 s (63 fps), skipped 0, incomplete 0,
   bad decode 0, 640×360**, 10/10 shutdown cycles clean.
 
-Known limitation: the HSV ranges do not wrap around hue `0/360`, so an eyedropper
-pick within `tolerance` of red gets a truncated band. The Valorant presets (purple,
-two yellows) are far from the wrap and unaffected.
+Known limitations:
+
+- The HSV ranges do not wrap around hue `0/360`, so an eyedropper pick within
+  `tolerance` of red gets a truncated band. The Valorant presets (purple, two
+  yellows) are far from the wrap and unaffected.
+- The bundled 256-report Renderer profile is a representative sample, not a
+  measurement of the user's mouse.
+- `km.lock_mx/my` still needs hardware verification; set `Lock axes` off if the
+  lock interacts badly with the injected moves.
+- The 1.5.1 embedded models return only HOLDING when the planner is created with an
+  empty history prefix. CB supplies a small zero-net 160-sample movement prefix; this
+  is an implementation workaround, not a replacement trajectory.
 
 ## Verification checklist (real hardware)
 
@@ -296,7 +371,16 @@ two yellows) are far from the wrap and unaffected.
    the weapon cadence; a target in the wide aim box but outside the orange trigger
    box must not fire.
 5. Aim: hold MB2 → the crosshair converges on the blob without overshoot, with the
-   Valorant sensitivity and the matching resolution preset. If movement is steppy,
-   raise `Segments` (e.g. `4`) and/or OBS FPS, and check `loop` in the Monitor.
-6. Disconnect the MAKCU mid-session → status `Disconnected`, no further injection,
-   left button released.
+   Valorant sensitivity and the matching resolution preset. Start with model `16 ms`,
+   latency `100 ms`, deadband `2`, hysteresis `6`, humanize `40 ms`, assist `35%`.
+   If the pull is too weak, raise `Assist` toward 40–45% or the fade toward 60–80 ms;
+   if it overshoots, raise the deadband/hysteresis or lower `Assist`. Keep assist
+   below 45% for a natural look. The Aim tab shows the DLL/model/profile and the
+   number of 1 kHz reports. If movement is steppy, check `loop` in the Monitor and
+   the video FPS; the output itself stays at 1 kHz.
+6. Deadband: hold MB2 on a stationary target with a noisy outline. The crosshair
+   should stop inside 2 px and move only after the error crosses 6 px.
+7. Model switch: release MB2, change 16 → 32 ms, then re-engage. The status should
+   show the new model; switching during an engagement is deferred until release.
+8. Disconnect the MAKCU mid-session → status `Disconnected`, no further injection,
+   left button released, axes unlocked.
