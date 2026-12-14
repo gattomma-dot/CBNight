@@ -62,14 +62,21 @@ simultaneously.
 
 ## OBS on PC1
 
-`Settings → Output → Output Mode: Advanced → Custom Output (FFmpeg)`:
+`Settings → Output → Output Mode: Advanced → Recording` (yes, Recording: the
+FFmpeg output is started with **Start Recording**, not Start Streaming):
 
 | Field | Value |
 | --- | --- |
-| URL | `udp://<PC2-ip>:1234` |
+| Type | `Custom Output (FFmpeg)` |
+| FFmpeg Output Type | `Output to URL` |
+| File path or URL | `udp://<PC2-ip>:1234` |
 | Container Format | `mjpeg` |
 | Video Encoder | `mjpeg` |
-| Resolution / FPS | `1280×720` @ `60` |
+| Resolution / FPS | the crop size, e.g. `128×128` or `160×160` @ `60` |
+
+When `Output to URL` is selected, the **URL field** is the one used; the recording
+path is ignored. Press **Start Recording** to send the stream. The current profile
+must point at PC2, not at a stale address: check the URL in the Recording tab.
 
 In CB, open **Video**, set `Source = UDP video`, `Bind IP = 0.0.0.0` (or the PC2
 LAN address), `Port = 1234`, `Decode scale = 1/2`, then **Apply**. The preview shows

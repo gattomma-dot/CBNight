@@ -1218,21 +1218,23 @@ namespace UIRenderer {
 
         const bool no_packets = ctx.video && ctx.video->Running() && stats.packets == 0;
         const bool overlay_missing = cfg.source == 0 && state.overlay_unavailable;
-        bool hint = false;
+        float preview_y = 400.0f;
         if (no_packets) {
             ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(392)));
             ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.45f, 1.0f),
-                               "No datagrams: allow UDP %d inbound in Windows Firewall/antivirus and check that OBS is streaming.",
-                               cfg.port);
-            hint = true;
+                               "No datagrams on UDP %d.", cfg.port);
+            ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(412)));
+            ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.45f, 1.0f),
+                               "OBS: Recording > Output to URL, then Start Recording; allow UDP in.");
+            preview_y = 446.0f;
         } else if (overlay_missing) {
             ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(392)));
             ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.45f, 1.0f),
                                "FOV outline unavailable: screen-capture exclusion was refused.");
-            hint = true;
+            preview_y = 416.0f;
         }
 
-        RenderPreview(ctx, layout, hint ? 416.0f : 400.0f);
+        RenderPreview(ctx, layout, preview_y);
     }
 
     inline void RenderMakcu(const Layout& layout, Context& ctx) {
