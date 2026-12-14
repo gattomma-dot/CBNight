@@ -12,7 +12,8 @@
 struct VideoStats {
     int fps = 0;
     uint64_t frames = 0;
-    uint64_t dropped = 0;
+    uint64_t skipped = 0;               // decoded frame replaced an undecoded one
+    uint64_t incomplete = 0;            // broken/truncated JPEG from the network
     uint64_t bad_decode = 0;
     uint64_t packets = 0;               // datagrams received, decoded or not
     int width = 0;

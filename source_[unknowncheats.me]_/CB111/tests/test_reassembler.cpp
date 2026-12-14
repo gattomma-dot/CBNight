@@ -34,13 +34,14 @@ void RunReassemblerTests() {
         CHECK(r.Pop(out) && out == a);
         CHECK(r.Pop(out) && out == b);
     }
-    {   // truncated frame then a good one: 1 dropped, frame recovered
+    {   // truncated frame then a good one: 1 incomplete, frame recovered
         cb::JpegReassembler r; auto f = Jpeg(9, 10, 60);
         r.Feed(f.data(), 10);                 // no EOI yet
         r.Feed(f.data(), f.size());           // new SOI -> drop partial, then complete
         std::vector<uint8_t> out;
         CHECK(r.Pop(out) && out == f);
         CHECK(r.DroppedFrames() == 1);
+        CHECK(r.IncompleteFrames() == 1 && r.SkippedFrames() == 0);
     }
     {   // oversized frame is dropped, never queued
         cb::JpegReassembler r;
@@ -50,13 +51,15 @@ void RunReassemblerTests() {
         std::vector<uint8_t> out;
         CHECK(!r.Pop(out));
         CHECK(r.DroppedFrames() >= 1);
+        CHECK(r.IncompleteFrames() >= 1 && r.SkippedFrames() == 0);
     }
-    {   // depth 2: third frame completes -> oldest dropped
+    {   // depth 2: third frame completes -> oldest skipped, not incomplete
         cb::JpegReassembler r;
         auto a = Jpeg(1,1,2), b = Jpeg(2,2,2), c = Jpeg(3,3,2);
         r.Feed(a.data(), a.size()); r.Feed(b.data(), b.size()); r.Feed(c.data(), c.size());
         std::vector<uint8_t> out;
         CHECK(r.Pop(out) && out == b);
         CHECK(r.Pop(out) && out == c);
+        CHECK(r.SkippedFrames() == 1 && r.IncompleteFrames() == 0);
     }
 }

@@ -117,6 +117,9 @@ void Engine::Start() {
     stop_.store(false);
     running_.store(true);
     fps_window_start_ms_ = NowMs();
+    loop_window_ = 0;
+    detect_us_window_ = 0.0;
+    bind_us_window_ = 0.0;
     thread_ = std::thread(&Engine::Loop, this);
 }
 
@@ -130,6 +133,9 @@ EngineStats Engine::Stats() const {
     std::lock_guard<std::mutex> lock(stats_mu_);
     EngineStats out = stats_;
     out.fps = fps_;
+    out.loop_hz = loop_hz_;
+    out.detect_ms = detect_ms_;
+    out.bind_ms = bind_ms_;
     return out;
 }
 
@@ -144,6 +150,7 @@ void Engine::Loop() {
         const int64_t now = NowMs();
         const int delta = static_cast<int>(now - prev_ms);
         prev_ms = now;
+        ++loop_window_;
 
         // Release a held injected click on schedule; never sleep in the loop.
         if (holding_ && now >= release_at_ms_) {
@@ -160,6 +167,7 @@ void Engine::Loop() {
 
         BindState binds;
         if (binds_) {
+            const auto bind_start = std::chrono::steady_clock::now();
             bool master_held = false;
             bool master_edge = false;
             binds_->Update(cfg, makcu_, now, &binds.aim_held, &binds.trigger_held,
@@ -177,6 +185,8 @@ void Engine::Loop() {
                     cfg = cfg_store_->Snapshot();
                 }
             }
+            bind_us_window_ += std::chrono::duration<double, std::micro>(
+                                   std::chrono::steady_clock::now() - bind_start).count();
         }
 
         FramePtr frame;
@@ -198,23 +208,37 @@ void Engine::Loop() {
             }
         }
 
-        Detection det;
+        Detection aim_det;
+        Detection trigger_det;
         if (frame && frame->width > 0 && frame->height > 0) {
             cb::HsvRange ranges[3];
             int range_count = 0;
             for (const cb::ColorPreset& color : cfg.colors) {
-                if (color.enabled && range_count < 3) ranges[range_count++] = color.range;
+                if (color.enabled && range_count < 3)
+                    ranges[range_count++] = cb::ExpandSv(color.range, cfg.tolerance);
             }
             if (range_count > 0) {
-                const RectI roi = FovRect(frame->width, frame->height, cfg.fov_w, cfg.fov_h,
-                                          cfg.fov_off_x, cfg.fov_off_y);
-                det = Detect(*frame, roi, ranges, range_count, cfg.min_pixels, cfg.fov_shape == 1);
+                const auto detect_start = std::chrono::steady_clock::now();
+                if (cfg.mode != 0) {   // aim allowed
+                    const RectI aim_roi = FovRect(frame->width, frame->height, cfg.fov_w, cfg.fov_h,
+                                                  cfg.fov_off_x, cfg.fov_off_y);
+                    aim_det = Detect(*frame, aim_roi, ranges, range_count, cfg.min_pixels,
+                                     cfg.fov_shape == 1);
+                }
+                if (cfg.mode != 1) {   // trigger allowed: small crosshair box
+                    const RectI trig_roi = FovRect(frame->width, frame->height,
+                                                   cfg.trigger_fov_w, cfg.trigger_fov_h, 0, 0);
+                    trigger_det = Detect(*frame, trig_roi, ranges, range_count, cfg.min_pixels,
+                                         false);
+                }
+                detect_us_window_ += std::chrono::duration<double, std::micro>(
+                                         std::chrono::steady_clock::now() - detect_start).count();
             }
         }
 
         const int frame_w = frame ? frame->width : 0;
         const int frame_h = frame ? frame->height : 0;
-        const EngineOut out = Decide(cfg, det, binds, frame_w, frame_h, state_, delta);
+        const EngineOut out = Decide(cfg, aim_det, trigger_det, binds, frame_w, frame_h, state_, delta);
 
         const bool link = makcu_ && makcu_->Connected();
         if (link && (out.fire || out.has_move)) {
@@ -226,7 +250,10 @@ void Engine::Loop() {
             stats_.last_cmd_ms = NowMs();
         }
 
-        UpdateStats(now, new_frame, det, binds, cfg.enabled);
+        // In trigger-only mode the crosshair detection is the useful target to
+        // show on the monitor; otherwise the aim detection is the main one.
+        const Detection& shown = (cfg.mode == 0) ? trigger_det : aim_det;
+        UpdateStats(now, new_frame, shown, trigger_det, binds, cfg.enabled);
 
         if (!new_frame) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
@@ -259,7 +286,7 @@ void Engine::HandleFire(const cb::Config& cfg, int64_t now_ms) {
 }
 
 void Engine::UpdateStats(int64_t now_ms, bool frame_seen, const Detection& det,
-                         const BindState& binds, bool enabled) {
+                         const Detection& trig, const BindState& binds, bool enabled) {
     std::lock_guard<std::mutex> lock(stats_mu_);
     if (frame_seen) {
         ++stats_.frames;
@@ -271,6 +298,10 @@ void Engine::UpdateStats(int64_t now_ms, bool frame_seen, const Detection& det,
         stats_.det_cx = det.cx;
         stats_.det_cy = det.cy;
         stats_.det_pixels = det.pixels;
+        stats_.trig_found = trig.found;
+        stats_.trig_cx = trig.cx;
+        stats_.trig_cy = trig.cy;
+        stats_.trig_pixels = trig.pixels;
     }
     stats_.aim_held = binds.aim_held;
     stats_.trigger_held = binds.trigger_held;
@@ -278,7 +309,13 @@ void Engine::UpdateStats(int64_t now_ms, bool frame_seen, const Detection& det,
 
     if (now_ms - fps_window_start_ms_ >= 1000) {
         fps_ = static_cast<int>(fps_window_frames_);
+        loop_hz_ = static_cast<int>(loop_window_);
+        detect_ms_ = static_cast<int>(detect_us_window_ / 1000.0);
+        bind_ms_ = static_cast<int>(bind_us_window_ / 1000.0);
         fps_window_frames_ = 0;
+        loop_window_ = 0;
+        detect_us_window_ = 0.0;
+        bind_us_window_ = 0.0;
         fps_window_start_ms_ = now_ms;
     }
 }

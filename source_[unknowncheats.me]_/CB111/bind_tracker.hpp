@@ -1,5 +1,8 @@
 #pragma once
+#include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <thread>
 
 #include <windows.h>
 
@@ -8,32 +11,54 @@
 
 // Maps the physical inputs bridged by the MAKCU to the three configured binds.
 // Mouse buttons come from the button-mask stream; keyboard state is polled with
-// km.isdown when the link is up, falling back to GetAsyncKeyState locally.
+// km.isdown on a dedicated thread, falling back to GetAsyncKeyState locally.
+//
+// The serial query is a blocking round trip (up to 12 ms). Doing it on the
+// engine thread stalled the aim/trigger loop every 20 ms and capped it at
+// roughly 65 fps; the engine now only reads an atomic snapshot.
 class BindTracker {
 public:
+    BindTracker() : poller_(&BindTracker::PollLoop, this) {}
+
+    ~BindTracker() {
+        stop_.store(true);
+        if (poller_.joinable()) poller_.join();
+    }
+
+    BindTracker(const BindTracker&) = delete;
+    BindTracker& operator=(const BindTracker&) = delete;
+
     void Reset() {
         aim_ = Slot{};
         trigger_ = Slot{};
         master_ = Slot{};
-        last_poll_ms_ = 0;
-        kb_aim_ = kb_trigger_ = kb_toggle_ = false;
+        kb_mask_.store(0);
+        aim_vk_.store(0);
+        trigger_vk_.store(0);
+        toggle_vk_.store(0);
     }
 
     void Update(const cb::Config& cfg, cb::MakcuDevice* makcu, int64_t now_ms,
                 bool* aim_held, bool* trigger_held, bool* master_held, bool* master_edge) {
+        (void)now_ms;
+        makcu_.store(makcu);
+
+        // Published for the poller. Kind 2 is keyboard; anything else is not.
+        aim_vk_.store(cfg.aim_bind.kind == 2 ? cfg.aim_bind.key : 0);
+        trigger_vk_.store(cfg.trigger_bind.kind == 2 ? cfg.trigger_bind.key : 0);
+        toggle_vk_.store(cfg.toggle_bind.kind == 2 ? cfg.toggle_bind.key : 0);
+
+        const uint8_t bits = kb_mask_.load();
+        const bool kb_aim = (bits & 1u) != 0;
+        const bool kb_trigger = (bits & 2u) != 0;
+        const bool kb_toggle = (bits & 4u) != 0;
+
         const bool link = makcu != nullptr && makcu->Connected();
         const uint8_t mask = link ? makcu->Buttons() : 0;
 
-        if (now_ms - last_poll_ms_ >= kPollMs) {
-            last_poll_ms_ = now_ms;
-            kb_aim_ = ReadKey(cfg.aim_bind, link, makcu, kb_aim_);
-            kb_trigger_ = ReadKey(cfg.trigger_bind, link, makcu, kb_trigger_);
-            kb_toggle_ = ReadKey(cfg.toggle_bind, link, makcu, kb_toggle_);
-        }
-
-        const bool raw_aim = RawState(cfg.aim_bind, link, mask, kb_aim_);
-        const bool raw_trigger = RawState(cfg.trigger_bind, link, mask, kb_trigger_);
-        const bool raw_master = RawState(cfg.toggle_bind, link, mask, kb_toggle_);
+        const bool raw_aim = RawState(cfg.aim_bind, link, mask, kb_aim);
+        const bool raw_trigger = RawState(cfg.trigger_bind, link, mask, kb_trigger);
+        const bool raw_master = RawState(cfg.toggle_bind, link, mask, kb_toggle);
 
         const bool master_rising = raw_master && !master_.raw;
 
@@ -103,17 +128,36 @@ private:
         }
     }
 
-    static bool ReadKey(const cb::Bind& bind, bool link, cb::MakcuDevice* makcu, bool previous) {
-        if (bind.kind != 2 || bind.key <= 0) return false;
+    static bool ReadKeyVk(int vk, bool link, cb::MakcuDevice* makcu, bool previous) {
+        if (vk <= 0) return false;
 
         if (link) {
-            const char* name = KeyName(bind.key);
+            const char* name = KeyName(vk);
             if (name) {
                 bool down = previous;
                 if (makcu->QueryIsDown(name, kQueryTimeoutMs, &down)) return down;
             }
         }
-        return (GetAsyncKeyState(bind.key) & 0x8000) != 0;
+        return (GetAsyncKeyState(vk) & 0x8000) != 0;
+    }
+
+    void PollLoop() {
+        while (!stop_.load()) {
+            cb::MakcuDevice* makcu = makcu_.load();
+            const bool link = makcu != nullptr && makcu->Connected();
+            const uint8_t previous = kb_mask_.load();
+
+            const int keys[3] = { aim_vk_.load(), trigger_vk_.load(), toggle_vk_.load() };
+            uint8_t bits = 0;
+            for (int i = 0; i < 3; ++i) {
+                if (ReadKeyVk(keys[i], link, makcu, (previous >> i) & 1u)) bits |= 1u << i;
+            }
+            kb_mask_.store(bits);
+
+            // Sleep in small slices so destruction does not wait a full period.
+            for (int slept = 0; slept < kPollMs && !stop_.load(); slept += 2)
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
     }
 
     static bool RawState(const cb::Bind& bind, bool link, uint8_t mask, bool keyboard_state) {
@@ -139,14 +183,18 @@ private:
         slot.raw = raw;
     }
 
-    static constexpr int64_t kPollMs = 20;
+    static constexpr int kPollMs = 20;
     static constexpr int kQueryTimeoutMs = 12;
 
     Slot aim_;
     Slot trigger_;
     Slot master_;
-    int64_t last_poll_ms_ = 0;
-    bool kb_aim_ = false;
-    bool kb_trigger_ = false;
-    bool kb_toggle_ = false;
+
+    std::atomic<bool> stop_{ false };
+    std::thread poller_;
+    std::atomic<cb::MakcuDevice*> makcu_{ nullptr };
+    std::atomic<int> aim_vk_{ 0 };
+    std::atomic<int> trigger_vk_{ 0 };
+    std::atomic<int> toggle_vk_{ 0 };
+    std::atomic<uint8_t> kb_mask_{ 0 };
 };

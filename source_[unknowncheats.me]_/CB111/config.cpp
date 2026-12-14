@@ -116,6 +116,8 @@ void SanitizeConfig(Config& c) {
     c.fov_off_x = ClampInt(c.fov_off_x, -4096, 4096);
     c.fov_off_y = ClampInt(c.fov_off_y, -4096, 4096);
     c.fov_shape = ClampInt(c.fov_shape, 0, 1);
+    c.trigger_fov_w = ClampInt(c.trigger_fov_w, 1, 4096);
+    c.trigger_fov_h = ClampInt(c.trigger_fov_h, 1, 4096);
 
     c.port = ClampInt(c.port, 1, 65535);
     c.decode_scale = ClampInt(c.decode_scale, 0, 3);
@@ -163,6 +165,8 @@ bool ConfigLoad(const char* path, Config& out) {
         else if (key == "fov_off_x") c.fov_off_x = ToInt(val);
         else if (key == "fov_off_y") c.fov_off_y = ToInt(val);
         else if (key == "fov_shape") c.fov_shape = ToInt(val);
+        else if (key == "trigger_fov_w") c.trigger_fov_w = ToInt(val);
+        else if (key == "trigger_fov_h") c.trigger_fov_h = ToInt(val);
         else if (key == "bind_ip") c.bind_ip = val;
         else if (key == "port") c.port = ToInt(val);
         else if (key == "decode_scale") c.decode_scale = ToInt(val);
@@ -217,6 +221,8 @@ bool ConfigSave(const char* path, const Config& in) {
     file << "fov_off_x=" << in.fov_off_x << "\n";
     file << "fov_off_y=" << in.fov_off_y << "\n";
     file << "fov_shape=" << in.fov_shape << "\n";
+    file << "trigger_fov_w=" << in.trigger_fov_w << "\n";
+    file << "trigger_fov_h=" << in.trigger_fov_h << "\n";
     file << "bind_ip=" << in.bind_ip << "\n";
     file << "port=" << in.port << "\n";
     file << "decode_scale=" << in.decode_scale << "\n";
@@ -272,6 +278,8 @@ void ConfigStore::UpdateDelta(const Config& base, const Config& next) {
     CB_TAKE(fov_off_x);
     CB_TAKE(fov_off_y);
     CB_TAKE(fov_shape);
+    CB_TAKE(trigger_fov_w);
+    CB_TAKE(trigger_fov_h);
     CB_TAKE(bind_ip);
     CB_TAKE(port);
     CB_TAKE(decode_scale);

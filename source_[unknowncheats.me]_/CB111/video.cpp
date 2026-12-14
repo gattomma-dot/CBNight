@@ -301,7 +301,8 @@ void VideoReceiver::ReceiveLoop() {
                           static_cast<unsigned>(ntohs(from.sin_port)));
             stats_.last_packet_from = text;
         }
-        stats_.dropped = reassembler.DroppedFrames() + pending_overwrites_;
+        stats_.skipped = reassembler.SkippedFrames() + pending_overwrites_;
+        stats_.incomplete = reassembler.IncompleteFrames();
     }
 }
 

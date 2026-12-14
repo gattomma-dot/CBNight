@@ -58,6 +58,41 @@ inline bool HsvMatchesAny(const Hsv& c, const HsvRange* ranges, int count) {
     return false;
 }
 
+// Widen only the saturation/value bounds. Hue bands stay as configured so a
+// wider tolerance cannot silently sweep in unrelated colors.
+inline HsvRange ExpandSv(const HsvRange& r, float amount) {
+    if (!(amount > 0.0f)) return r;
+    HsvRange out = r;
+    out.s_low = (std::max)(0.0f, r.s_low - amount);
+    out.s_high = (std::min)(100.0f, r.s_high + amount);
+    out.v_low = (std::max)(0.0f, r.v_low - amount);
+    out.v_high = (std::min)(100.0f, r.v_high + amount);
+    return out;
+}
+
+// Cheap RGB prefilter: computes V and S once, skips the hue conversion for the
+// dark/desaturated majority of a frame. The final decision is still made by
+// HsvMatchesAny, so the result is identical to converting every pixel.
+inline bool RgbMatchesAny(int r, int g, int b, const HsvRange* ranges, int count) {
+    if (!ranges || count <= 0) return false;
+    const int maxc = (std::max)({ r, g, b });
+    if (maxc <= 0) return false;
+    const int minc = (std::min)({ r, g, b });
+    const float v = static_cast<float>(maxc) * (100.0f / 255.0f);
+    const float s = static_cast<float>(maxc - minc) * 100.0f / static_cast<float>(maxc);
+
+    bool sv_ok = false;
+    for (int i = 0; i < count && !sv_ok; ++i) {
+        const HsvRange& q = ranges[i];
+        // Epsilon covers float rounding differences with RgbToHsv's order.
+        if (v >= q.v_low - 0.01f && v <= q.v_high + 0.01f &&
+            s >= q.s_low - 0.01f && s <= q.s_high + 0.01f)
+            sv_ok = true;
+    }
+    if (!sv_ok) return false;
+    return HsvMatchesAny(RgbToHsv(r, g, b), ranges, count);
+}
+
 // No hue wraparound: a colour near H=0 or H=360 gets a clipped band.
 inline HsvRange RangeAround(const Hsv& c, float hue_half_width, float sv_tolerance) {
     HsvRange r;

@@ -58,4 +58,36 @@ void RunDetectorTests() {
         CHECK(!Detect(f, r, &purple, 1, 1, true).found);
         CHECK(Detect(f, r, &purple, 1, 1, false).found);
     }
+    {   // full outline: centroid is the ring centre, not the nearest edge
+        Frame f = MakeFrame(64, 64);
+        for (int x = 20; x <= 39; ++x) Put(f, x, 20, 204, 51, 255);
+        for (int x = 20; x <= 39; ++x) Put(f, x, 39, 204, 51, 255);
+        for (int y = 21; y < 39; ++y) Put(f, 20, y, 204, 51, 255);
+        for (int y = 21; y < 39; ++y) Put(f, 39, y, 204, 51, 255);
+        Detection d = Detect(f, FovRect(64, 64, 63, 63, 0, 0), &purple, 1, 3, false);
+        CHECK(d.found && d.pixels == 76);
+        CHECK(d.cx > 29.0f && d.cx < 30.0f && d.cy > 29.0f && d.cy < 30.0f);
+    }
+    {   // diagonal pixels are one 8-connected component
+        Frame f = MakeFrame(64, 64);
+        Put(f, 30, 30, 204, 51, 255);
+        Put(f, 31, 31, 204, 51, 255);
+        Put(f, 32, 32, 204, 51, 255);
+        Detection d = Detect(f, FovRect(64, 64, 63, 63, 0, 0), &purple, 1, 3, false);
+        CHECK(d.found && d.pixels == 3);
+    }
+    {   // tolerance recovers a blended edge that the preset rejects
+        Frame f = MakeFrame(64, 64);
+        for (int y = 30; y <= 32; ++y) for (int x = 30; x <= 32; ++x) Put(f, x, y, 143, 44, 176);
+        CHECK(!Detect(f, FovRect(64, 64, 63, 63, 0, 0), &purple, 1, 3, false).found);
+        cb::HsvRange wide = cb::ExpandSv(purple, 20.0f);
+        CHECK(Detect(f, FovRect(64, 64, 63, 63, 0, 0), &wide, 1, 3, false).found);
+    }
+    {   // component selection: small centred blob beats a large corner one
+        Frame f = MakeFrame(64, 64);
+        for (int y = 30; y <= 32; ++y) for (int x = 30; x <= 32; ++x) Put(f, x, y, 204, 51, 255);
+        for (int y = 2; y <= 10; ++y) for (int x = 54; x <= 62; ++x) Put(f, x, y, 204, 51, 255);
+        Detection d = Detect(f, FovRect(64, 64, 63, 63, 0, 0), &purple, 1, 3, false);
+        CHECK(d.found && d.cx > 30.0f && d.cx < 32.0f && d.cy > 30.0f && d.cy < 32.0f);
+    }
 }

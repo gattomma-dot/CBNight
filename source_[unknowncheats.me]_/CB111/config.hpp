@@ -44,10 +44,15 @@ struct Config {
     int aim_max_step = 60;        // counts per axis per frame
     int aim_segments = 0;
 
-    // FOV box (video pixels)
+    // Aim FOV box (video pixels)
     int fov_w = 160, fov_h = 160;
     int fov_off_x = 0, fov_off_y = 0;
     int fov_shape = 0;            // 0 square, 1 circle
+
+    // Trigger FOV (video pixels), always centred on the crosshair. Kept
+    // separate from the larger aim FOV so the trigger only fires when the
+    // target is actually under the centre dot.
+    int trigger_fov_w = 32, trigger_fov_h = 32;
 
     // Video
     std::string bind_ip = "0.0.0.0";

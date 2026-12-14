@@ -78,9 +78,10 @@ int main() {
     for (int i = 1; i <= 6; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
         const VideoStats s = receiver.Stats();
-        std::printf("  t=%dms frames=%llu dropped=%llu bad=%llu %dx%d\n", i * 500,
+        std::printf("  t=%dms frames=%llu skipped=%llu incomplete=%llu bad=%llu %dx%d\n", i * 500,
                     static_cast<unsigned long long>(s.frames),
-                    static_cast<unsigned long long>(s.dropped),
+                    static_cast<unsigned long long>(s.skipped),
+                    static_cast<unsigned long long>(s.incomplete),
                     static_cast<unsigned long long>(s.bad_decode), s.width, s.height);
     }
 
@@ -113,9 +114,10 @@ int main() {
     StopSender(sender);
 
     const bool ok = stream_ok && cycles_ok;
-    std::printf("frames=%llu fps=%d dropped=%llu bad_decode=%llu %dx%d seq=%llu\n",
+    std::printf("frames=%llu fps=%d skipped=%llu incomplete=%llu bad_decode=%llu %dx%d seq=%llu\n",
                 static_cast<unsigned long long>(stats.frames), stats.fps,
-                static_cast<unsigned long long>(stats.dropped),
+                static_cast<unsigned long long>(stats.skipped),
+                static_cast<unsigned long long>(stats.incomplete),
                 static_cast<unsigned long long>(stats.bad_decode), stats.width, stats.height,
                 latest ? static_cast<unsigned long long>(latest->seq) : 0ull);
     std::printf(ok ? "VIDEO PIPELINE OK\n" : "VIDEO PIPELINE FAILED\n");

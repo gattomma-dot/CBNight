@@ -17,15 +17,20 @@ public:
     void Feed(const uint8_t* data, size_t len);
     bool Pop(std::vector<uint8_t>& out);
 
-    size_t DroppedFrames() const { return dropped_; }
-    void ResetStats() { dropped_ = 0; }
+    // Truncated/oversized frames: real stream damage (packet loss, restarts).
+    size_t IncompleteFrames() const { return incomplete_; }
+    // Frames completed faster than they were consumed: intentional skipping.
+    size_t SkippedFrames() const { return skipped_; }
+    size_t DroppedFrames() const { return incomplete_ + skipped_; }
+    void ResetStats() { incomplete_ = skipped_ = 0; }
 
 private:
     void PushFrame(size_t start, size_t end);
 
     std::vector<uint8_t> buf_;
     std::deque<std::vector<uint8_t>> done_;
-    size_t dropped_ = 0;
+    size_t incomplete_ = 0;
+    size_t skipped_ = 0;
 };
 
 inline void JpegReassembler::PushFrame(size_t start, size_t end) {
@@ -33,7 +38,7 @@ inline void JpegReassembler::PushFrame(size_t start, size_t end) {
                        buf_.begin() + static_cast<std::ptrdiff_t>(end) + 1);
     while (done_.size() > kMaxQueued) {
         done_.pop_front();
-        ++dropped_;
+        ++skipped_;
     }
 }
 
@@ -52,7 +57,7 @@ inline void JpegReassembler::Feed(const uint8_t* data, size_t len) {
         while (scan + 1 < size) {
             if (buf_[scan] == 0xFF) {
                 if (buf_[scan + 1] == 0xD9) { frame_end = scan + 1; break; }
-                if (buf_[scan + 1] == 0xD8) { restarted = true; ++dropped_; break; }
+                if (buf_[scan + 1] == 0xD8) { restarted = true; ++incomplete_; break; }
             }
             ++scan;
         }
@@ -63,7 +68,7 @@ inline void JpegReassembler::Feed(const uint8_t* data, size_t len) {
     }
 
     if (size - pos > kMaxFrameBytes) {             // runaway frame: discard
-        ++dropped_;
+        ++incomplete_;
         pos = size;
     }
     if (pos > 0) buf_.erase(buf_.begin(), buf_.begin() + static_cast<std::ptrdiff_t>(pos));

@@ -513,12 +513,14 @@ namespace UIRenderer {
         int w = 0;
         int h = 0;
         uint64_t seq = 0;
+        int64_t last_ms = 0;
 
         void Release() {
             if (srv) { srv->Release(); srv = nullptr; }
             if (texture) { texture->Release(); texture = nullptr; }
             w = h = 0;
             seq = 0;
+            last_ms = 0;
         }
 
         bool Create(ID3D11Device* device, int width, int height) {
@@ -602,7 +604,8 @@ namespace UIRenderer {
         cb::HsvRange ranges[3];
         int range_count = 0;
         for (const cb::ColorPreset& color : cfg.colors)
-            if (color.enabled && range_count < 3) ranges[range_count++] = color.range;
+            if (color.enabled && range_count < 3)
+                ranges[range_count++] = cb::ExpandSv(color.range, cfg.tolerance);
 
         const RectI roi = FovRect(frame.width, frame.height, cfg.fov_w, cfg.fov_h,
                                   cfg.fov_off_x, cfg.fov_off_y);
@@ -633,8 +636,7 @@ namespace UIRenderer {
                 }
                 bool matched = false;
                 if (in_roi && range_count > 0)
-                    matched = cb::HsvMatchesAny(cb::RgbToHsv(src[2], src[1], src[0]),
-                                                ranges, range_count);
+                    matched = cb::RgbMatchesAny(src[2], src[1], src[0], ranges, range_count);
                 if (matched) {
                     ++view.matches;
                     dst[0] = 70;    // B
@@ -664,9 +666,11 @@ namespace UIRenderer {
         if (!data || width <= 0 || height <= 0 || stride <= 0) return false;
         if (texture.w != width || texture.h != height || !texture.srv)
             texture.Create(device, width, height);
-        if (texture.srv && key != texture.seq) {
+        const int64_t now = NowMs();
+        if (texture.srv && key != texture.seq && now - texture.last_ms >= 33) {
             texture.Update(context, data, stride);
             texture.seq = key;
+            texture.last_ms = now;   // cap 30 Hz: previews do not need 120 Hz
         }
         if (!texture.srv) return false;
         const float available_w = box_max.x - box_min.x - pad * 2.0f;
@@ -701,9 +705,11 @@ namespace UIRenderer {
 
         if (texture.w != frame->width || texture.h != frame->height || !texture.srv)
             texture.Create(ctx.device, frame->width, frame->height);
-        if (texture.srv && frame->seq != texture.seq) {
+        const int64_t now = NowMs();
+        if (texture.srv && frame->seq != texture.seq && now - texture.last_ms >= 33) {
             texture.Update(ctx.context, *frame);
             texture.seq = frame->seq;
+            texture.last_ms = now;   // 30 Hz previews are plenty and save CPU/GPU
         }
         if (!texture.srv) return;
 
@@ -727,6 +733,12 @@ namespace UIRenderer {
         draw->AddRect(map(static_cast<float>(roi.x), static_cast<float>(roi.y)),
                       map(static_cast<float>(roi.x + roi.w), static_cast<float>(roi.y + roi.h)),
                       IM_COL32(160, 140, 255, 220), 0.0f, 0, Px(1.5f));
+        const RectI trig_roi = FovRect(frame->width, frame->height, cfg.trigger_fov_w,
+                                       cfg.trigger_fov_h, 0, 0);
+        draw->AddRect(map(static_cast<float>(trig_roi.x), static_cast<float>(trig_roi.y)),
+                      map(static_cast<float>(trig_roi.x + trig_roi.w),
+                          static_cast<float>(trig_roi.y + trig_roi.h)),
+                      IM_COL32(255, 170, 80, 240), 0.0f, 0, Px(1.5f));
         ImVec2 center = map(frame->width * 0.5f, frame->height * 0.5f);
         draw->AddLine(ImVec2(center.x - Px(8), center.y), ImVec2(center.x + Px(8), center.y),
                       IM_COL32(255, 255, 255, 150));
@@ -740,9 +752,20 @@ namespace UIRenderer {
             if (u >= 0.0f && u < 1.0f && v >= 0.0f && v < 1.0f) {
                 const int px = (std::min)(frame->width - 1, static_cast<int>(u * frame->width));
                 const int py = (std::min)(frame->height - 1, static_cast<int>(v * frame->height));
-                const uint8_t* pixel = frame->bgra.data() + static_cast<size_t>(py) * frame->stride +
-                                       static_cast<size_t>(px) * 4;
-                const cb::Hsv hsv = cb::RgbToHsv(pixel[2], pixel[1], pixel[0]);
+                // Sample the most saturated pixel in a 7x7 neighbourhood: a thin
+                // highlight outline rarely lands exactly under the cursor and
+                // edges are blended, which used to give a grey/desaturated pick.
+                cb::Hsv hsv;
+                float best_s = -1.0f;
+                for (int sy = (std::max)(0, py - 3); sy <= (std::min)(frame->height - 1, py + 3); ++sy) {
+                    for (int sx = (std::max)(0, px - 3); sx <= (std::min)(frame->width - 1, px + 3); ++sx) {
+                        const uint8_t* p = frame->bgra.data() +
+                                           static_cast<size_t>(sy) * frame->stride +
+                                           static_cast<size_t>(sx) * 4;
+                        const cb::Hsv candidate = cb::RgbToHsv(p[2], p[1], p[0]);
+                        if (candidate.s > best_s) { best_s = candidate.s; hsv = candidate; }
+                    }
+                }
                 const float tolerance = (std::max)(1.0f, cfg.tolerance);
                 const int preset = state.pick_preset;
                 ctx.cfg->Edit([&](cb::Config& c) {
@@ -862,7 +885,7 @@ namespace UIRenderer {
         if (ColorBlock(layout, cfg, 1, "Yellow", 322, state.pick_preset)) changed = true;
         if (ColorBlock(layout, cfg, 2, "Yellow 2", 388, state.pick_preset)) changed = true;
 
-        if (FloatRow(layout, "Tolerance", "Tolerance", 456, cfg.tolerance, 0.0f, 50.0f, "%.1f"))
+        if (FloatRow(layout, "Color tolerance", "Tolerance", 456, cfg.tolerance, 0.0f, 50.0f, "%.1f"))
             changed = true;
         if (StepperRow(layout, "Min pixels", "MinPixels", 496, cfg.min_pixels, 1, 50, "px"))
             changed = true;
@@ -877,7 +900,7 @@ namespace UIRenderer {
         ImGui::TextColored(UITheme::kMuted, "%s",
                            state.pick_preset >= 0
                                ? "Eyedropper armed: click the preview on the Video tab."
-                               : "All enabled colors are matched at once. Pick arms the eyedropper.");
+                               : "Tolerance widens S/V of every preset; 20-30 helps compressed streams.");
 
         if (changed) ctx.cfg->UpdateDelta(base, cfg);
     }
@@ -908,7 +931,16 @@ namespace UIRenderer {
         if (SliderRow(layout, "Click count", "Clicks", 284, cfg.click_count, 1, 10, "%d"))
             changed = true;
 
-        ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(332)));
+        Section(layout, "Trigger FOV (video px, centred)", 332);
+        if (StepperRow(layout, "Width", "TrigFovW", 374, cfg.trigger_fov_w, 1, 720, "px"))
+            changed = true;
+        if (StepperRow(layout, "Height", "TrigFovH", 414, cfg.trigger_fov_h, 1, 720, "px"))
+            changed = true;
+        ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(456)));
+        ImGui::TextColored(UITheme::kMuted,
+                           "Only pixels inside this crosshair box can fire. Keep it small (16-48 px).");
+
+        ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(500)));
         if (ImGui::Button("Send test click", ImVec2(Px(180), Px(32)))) {
             if (ctx.makcu && ctx.makcu->Connected()) {
                 const int count = (std::max)(1, cfg.click_count);
@@ -916,7 +948,7 @@ namespace UIRenderer {
             }
         }
 
-        ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(380)));
+        ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(548)));
         ImGui::TextColored(UITheme::kMuted, "%s",
                            ctx.makcu && ctx.makcu->Connected()
                                ? "Click is injected by the MAKCU on PC1."
@@ -951,26 +983,37 @@ namespace UIRenderer {
         if (SliderRow(layout, "Video covers", "SourceGameW", 244, cfg.source_game_width,
                       0, cfg.game_width, "%d px"))
             changed = true;
-        ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(274)));
-        ImGui::TextColored(UITheme::kMuted,
-                           "Game pixels across the video width: 0 = full game, 128 = 128 px crop.");
+        {
+            const int cover_px = cfg.source_game_width > 0 ? cfg.source_game_width : cfg.game_width;
+            const float cover_deg = cfg.game_width > 0
+                                        ? cfg.hfov * static_cast<float>(cover_px) /
+                                              static_cast<float>(cfg.game_width)
+                                        : 0.0f;
+            ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(274)));
+            ImGui::TextColored(UITheme::kMuted,
+                               "Covers %d game px = %.1f° horizontal. 0 = full game; 128 = a 128 px crop.",
+                               cover_px, cover_deg);
+        }
         if (SliderRow(layout, "Smoothing", "Smooth", 308, cfg.aim_smoothing, 0, 100, "%d"))
             changed = true;
         if (SliderRow(layout, "Max step", "MaxStep", 348, cfg.aim_max_step, 1, 500, "%d ct"))
             changed = true;
         if (SliderRow(layout, "Segments", "Segments", 388, cfg.aim_segments, 0, 32, "%d"))
             changed = true;
+        ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(420)));
+        ImGui::TextColored(UITheme::kMuted,
+                           "Segments > 0 lets the MAKCU split each step: smoother aim, same counts.");
 
-        Section(layout, "FOV box (video pixels)", 438);
-        if (StepperRow(layout, "Width", "FovW", 480, cfg.fov_w, 1, 720, "px")) changed = true;
-        if (StepperRow(layout, "Height", "FovH", 520, cfg.fov_h, 1, 720, "px")) changed = true;
-        if (SliderRow(layout, "Offset X", "OffX", 560, cfg.fov_off_x, -720, 720, "%d")) changed = true;
-        if (SliderRow(layout, "Offset Y", "OffY", 600, cfg.fov_off_y, -720, 720, "%d")) changed = true;
+        Section(layout, "Aim FOV box (video pixels)", 450);
+        if (StepperRow(layout, "Width", "FovW", 492, cfg.fov_w, 1, 720, "px")) changed = true;
+        if (StepperRow(layout, "Height", "FovH", 532, cfg.fov_h, 1, 720, "px")) changed = true;
+        if (SliderRow(layout, "Offset X", "OffX", 572, cfg.fov_off_x, -720, 720, "%d")) changed = true;
+        if (SliderRow(layout, "Offset Y", "OffY", 612, cfg.fov_off_y, -720, 720, "%d")) changed = true;
 
-        RowLabel(layout, "Shape", 640);
+        RowLabel(layout, "Shape", 652);
         const char* shapes[] = { "Square", "Circle" };
         int shape = cfg.fov_shape;
-        if (ComboField(layout, "Shape", 640, shape, shapes, 2)) {
+        if (ComboField(layout, "Shape", 652, shape, shapes, 2)) {
             cfg.fov_shape = shape;
             changed = true;
         }
@@ -1009,13 +1052,16 @@ namespace UIRenderer {
         FramePtr frame = ctx.video ? ctx.video->Latest() : nullptr;
         const long long age = frame ? static_cast<long long>(NowMs() - frame->timestamp_ms) : -1;
         const bool det_found = frame != nullptr && age >= 0 && age < 1000 && engine.det_found;
+        const bool trig_found = frame != nullptr && age >= 0 && age < 1000 && engine.trig_found;
         auto* draw = ImGui::GetWindowDrawList();
 
         Section(layout, "Live status", 82);
         ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(116)));
-        ImGui::TextColored(UITheme::kMuted, "FPS %d · packets %llu · dropped %llu · bad decode %llu · %dx%d",
+        ImGui::TextColored(UITheme::kMuted,
+                           "FPS %d · packets %llu · skipped %llu · incomplete %llu · bad decode %llu · %dx%d",
                            stats.fps, static_cast<unsigned long long>(stats.packets),
-                           static_cast<unsigned long long>(stats.dropped),
+                           static_cast<unsigned long long>(stats.skipped),
+                           static_cast<unsigned long long>(stats.incomplete),
                            static_cast<unsigned long long>(stats.bad_decode), stats.width, stats.height);
         ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(138)));
         if (ctx.video && ctx.video->Running()) {
@@ -1030,12 +1076,15 @@ namespace UIRenderer {
         ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(162)));
         if (det_found) {
             ImGui::TextColored(ImVec4(0.36f, 0.86f, 0.52f, 1.0f),
-                               "Target: %d px · centroid (%.1f, %.1f) · engine %d fps",
-                               engine.det_pixels, engine.det_cx, engine.det_cy, engine.fps);
+                               "Target: %d px @ (%.1f, %.1f) · crosshair: %s · engine %d fps · loop %d/s · detect %d ms/s · binds %d ms/s",
+                               engine.det_pixels, engine.det_cx, engine.det_cy,
+                               trig_found ? "FOUND" : "none", engine.fps,
+                               engine.loop_hz, engine.detect_ms, engine.bind_ms);
         } else {
             ImGui::TextColored(UITheme::kMuted,
-                               "Target: none · engine %d fps · %llu detections total",
-                               engine.fps, static_cast<unsigned long long>(engine.detections));
+                               "Target: none · crosshair: %s · engine %d fps · loop %d/s · detect %d ms/s · binds %d ms/s",
+                               trig_found ? "FOUND" : "none", engine.fps,
+                               engine.loop_hz, engine.detect_ms, engine.bind_ms);
         }
 
         Section(layout, "Inputs", 198);
@@ -1050,6 +1099,8 @@ namespace UIRenderer {
         StatusChip(draw, chip_origin, cursor, chip, engine.trigger_held);
         std::snprintf(chip, sizeof(chip), "Target %s", det_found ? "FOUND" : "none");
         StatusChip(draw, chip_origin, cursor, chip, det_found);
+        std::snprintf(chip, sizeof(chip), "Crosshair %s", trig_found ? "FOUND" : "none");
+        StatusChip(draw, chip_origin, cursor, chip, trig_found);
 
         ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(274)));
         ImGui::TextUnformatted("MAKCU buttons");
@@ -1141,6 +1192,19 @@ namespace UIRenderer {
             draw->AddLine(ImVec2(p.x, p.y + Px(9)), ImVec2(p.x, p.y + Px(12)),
                           IM_COL32(80, 255, 130, 255), Px(1.5f));
         }
+
+        // Trigger box and its own target (orange), for verifying that the
+        // trigger only fires when the crosshair is actually covered.
+        const RectI trig_roi = FovRect(view.width, view.height, cfg.trigger_fov_w,
+                                       cfg.trigger_fov_h, 0, 0);
+        draw->AddRect(map(static_cast<float>(trig_roi.x), static_cast<float>(trig_roi.y)),
+                      map(static_cast<float>(trig_roi.x + trig_roi.w),
+                          static_cast<float>(trig_roi.y + trig_roi.h)),
+                      IM_COL32(255, 170, 80, 240), 0.0f, 0, Px(1.5f));
+        if (cfg.mode != 0 && trig_found && engine.trig_pixels > 0) {
+            const ImVec2 p = map(engine.trig_cx, engine.trig_cy);
+            draw->AddCircle(p, Px(5), IM_COL32(255, 170, 80, 255), 16, Px(2.0f));
+        }
     }
 
     inline void RenderVideo(const Layout& layout, Context& ctx) {
@@ -1213,10 +1277,18 @@ namespace UIRenderer {
         const VideoStats stats = ctx.video ? ctx.video->Stats() : VideoStats{};
         FramePtr latest = ctx.video ? ctx.video->Latest() : nullptr;
         const long long age = latest ? static_cast<long long>(NowMs() - latest->timestamp_ms) : -1;
+        const int cover_px = cfg.source_game_width > 0 ? cfg.source_game_width : cfg.game_width;
+        const float cover_deg = cfg.game_width > 0
+                                    ? cfg.hfov * static_cast<float>(cover_px) /
+                                          static_cast<float>(cfg.game_width)
+                                    : 0.0f;
         ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(350)));
-        ImGui::TextColored(UITheme::kMuted, "FPS %d · dropped %llu · bad decode %llu · %dx%d",
-                           stats.fps, static_cast<unsigned long long>(stats.dropped),
-                           static_cast<unsigned long long>(stats.bad_decode), stats.width, stats.height);
+        ImGui::TextColored(UITheme::kMuted,
+                           "FPS %d · skipped %llu · incomplete %llu · bad decode %llu · %dx%d · covers %.1f°",
+                           stats.fps, static_cast<unsigned long long>(stats.skipped),
+                           static_cast<unsigned long long>(stats.incomplete),
+                           static_cast<unsigned long long>(stats.bad_decode), stats.width, stats.height,
+                           cover_deg);
         ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(372)));
         ImGui::TextColored(UITheme::kMuted, "Age %lld ms · packets %llu from %s", age,
                            static_cast<unsigned long long>(stats.packets),
@@ -1224,6 +1296,8 @@ namespace UIRenderer {
 
         const bool no_packets = ctx.video && ctx.video->Running() && stats.packets == 0;
         const bool overlay_missing = cfg.source == 0 && state.overlay_unavailable;
+        const bool small_crop = cfg.source_game_width > 0 && cfg.game_width > 0 &&
+                                cfg.source_game_width * 8 < cfg.game_width;
         float preview_y = 400.0f;
         if (no_packets) {
             ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(392)));
@@ -1233,6 +1307,12 @@ namespace UIRenderer {
             ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.45f, 1.0f),
                                "OBS: Recording > Output to URL, then Start Recording; allow UDP in.");
             preview_y = 446.0f;
+        } else if (small_crop) {
+            ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(392)));
+            ImGui::TextColored(ImVec4(1.0f, 0.65f, 0.35f, 1.0f),
+                               "Small crop: the bot sees only %d game px (%.1f°). Enemies outside it are invisible.",
+                               cover_px, cover_deg);
+            preview_y = 416.0f;
         } else if (overlay_missing) {
             ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(392)));
             ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.45f, 1.0f),

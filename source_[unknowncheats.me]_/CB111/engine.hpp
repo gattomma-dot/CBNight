@@ -34,12 +34,16 @@ struct EngineState {
 };
 
 // Pure decision core (engine_core.cpp): no Windows, sockets or serial, so the
-// test build can exercise it directly.
-EngineOut Decide(const cb::Config& cfg, const Detection& det, const BindState& binds,
-                 int frame_w, int frame_h, EngineState& st, int delta_ms);
+// test build can exercise it directly. Aim and trigger receive separate
+// detections: the aim FOV is wide, the trigger FOV is a small crosshair box.
+EngineOut Decide(const cb::Config& cfg, const Detection& aim_det, const Detection& trigger_det,
+                 const BindState& binds, int frame_w, int frame_h, EngineState& st, int delta_ms);
 
 struct EngineStats {
     int fps = 0;
+    int loop_hz = 0;      // loop iterations per second (fps only counts new frames)
+    int detect_ms = 0;    // ms per second spent in detection
+    int bind_ms = 0;      // ms per second spent reading binds (serial polling)
     uint64_t frames = 0;
     uint64_t detections = 0;
     int64_t last_cmd_ms = 0;
@@ -49,6 +53,10 @@ struct EngineStats {
     float det_cx = 0.0f;
     float det_cy = 0.0f;
     int det_pixels = 0;
+    bool trig_found = false;
+    float trig_cx = 0.0f;
+    float trig_cy = 0.0f;
+    int trig_pixels = 0;
     bool aim_held = false;
     bool trigger_held = false;
     bool bot_enabled = false;
@@ -72,7 +80,7 @@ private:
     void Loop();
     void HandleFire(const cb::Config& cfg, int64_t now_ms);
     void UpdateStats(int64_t now_ms, bool frame_seen, const Detection& det,
-                     const BindState& binds, bool enabled);
+                     const Detection& trig, const BindState& binds, bool enabled);
 
     VideoReceiver* video_ = nullptr;
     cb::MakcuDevice* makcu_ = nullptr;
@@ -95,6 +103,12 @@ private:
     mutable std::mutex stats_mu_;
     EngineStats stats_;
     uint64_t fps_window_frames_ = 0;
+    uint64_t loop_window_ = 0;
+    double detect_us_window_ = 0.0;
+    double bind_us_window_ = 0.0;
     int64_t fps_window_start_ms_ = 0;
     int fps_ = 0;
+    int loop_hz_ = 0;
+    int detect_ms_ = 0;
+    int bind_ms_ = 0;
 };

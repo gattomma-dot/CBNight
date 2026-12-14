@@ -5,8 +5,8 @@
 
 #include "valorant.hpp"
 
-EngineOut Decide(const cb::Config& cfg, const Detection& det, const BindState& binds,
-                 int frame_w, int frame_h, EngineState& st, int delta_ms) {
+EngineOut Decide(const cb::Config& cfg, const Detection& aim_det, const Detection& trigger_det,
+                 const BindState& binds, int frame_w, int frame_h, EngineState& st, int delta_ms) {
     EngineOut out;
 
     // Cooldown ticks down even while no target is visible.
@@ -15,11 +15,14 @@ EngineOut Decide(const cb::Config& cfg, const Detection& det, const BindState& b
         if (st.cooldown_left_ms < 0) st.cooldown_left_ms = 0;
     }
 
-    if (!cfg.enabled || !det.found) return out;
+    if (!cfg.enabled) return out;
 
-    // Trigger: mode 1 is aim-only. The cooldown gets the same bounded jitter as
-    // the hold so the cadence is not perfectly periodic.
-    if (cfg.mode != 1 && binds.trigger_held && st.cooldown_left_ms <= 0) {
+    // Trigger: mode 1 is aim-only. Uses its own small detection at the
+    // crosshair, so a target anywhere in the wide aim FOV cannot fire the bot.
+    // The cooldown gets the same bounded jitter as the hold so the cadence is
+    // not perfectly periodic.
+    if (cfg.mode != 1 && binds.trigger_held && trigger_det.found &&
+        st.cooldown_left_ms <= 0) {
         out.fire = true;
         int cooldown = cfg.trigger_cooldown_ms;
         if (cfg.hold_rand_ms > 0) {
@@ -32,7 +35,7 @@ EngineOut Decide(const cb::Config& cfg, const Detection& det, const BindState& b
     }
 
     // Aim: mode 0 is trigger-only.
-    if (cfg.mode != 0 && binds.aim_held && frame_w > 0 && frame_h > 0) {
+    if (cfg.mode != 0 && binds.aim_held && aim_det.found && frame_w > 0 && frame_h > 0) {
         // If OBS already sends a crop, the video covers only part of the game
         // width. Scaling the crop's angular span (instead of pretending it is
         // the whole screen) keeps counts per video pixel correct.
@@ -42,8 +45,8 @@ EngineOut Decide(const cb::Config& cfg, const Detection& det, const BindState& b
                           static_cast<float>(cfg.game_width);
         const float smoothing = 1.0f + static_cast<float>((std::max)(0, cfg.aim_smoothing)) / 100.0f;
 
-        const float dx_px = (det.cx - static_cast<float>(frame_w) * 0.5f) / smoothing;
-        const float dy_px = (det.cy - static_cast<float>(frame_h) * 0.5f) / smoothing;
+        const float dx_px = (aim_det.cx - static_cast<float>(frame_w) * 0.5f) / smoothing;
+        const float dy_px = (aim_det.cy - static_cast<float>(frame_h) * 0.5f) / smoothing;
 
         const float raw_dx = cb::CountsForPixels(dx_px, cfg.sens, video_hfov, frame_w);
         const float raw_dy = cb::CountsForPixels(dy_px, cfg.sens, video_hfov, frame_w);

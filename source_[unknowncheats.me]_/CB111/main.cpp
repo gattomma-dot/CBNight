@@ -8,6 +8,9 @@
 #include <string>
 #include <thread>
 
+#include <windows.h>
+#include <timeapi.h>
+
 #include "capture_overlay.hpp"
 #include "config.hpp"
 #include "engine.hpp"
@@ -39,6 +42,11 @@ int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
         ::CloseHandle(single_instance);
         return 0;
     }
+
+    // 1 ms timer resolution: without it Sleep(1) in the engine loop can round
+    // up to the 15.6 ms system tick on older Windows setups, capping the loop
+    // near 64 fps regardless of how fast the CPU really is.
+    timeBeginPeriod(1);
 
     ImGui_ImplWin32_EnableDpiAwareness();
     const float dpiScale = ImGui_ImplWin32_GetDpiScaleForMonitor(
@@ -164,6 +172,7 @@ int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
     ::DestroyWindow(hwnd);
     ::UnregisterClassW(wc.lpszClassName, wc.hInstance);
     if (single_instance) ::CloseHandle(single_instance);
+    timeEndPeriod(1);
 
     return 0;
 }
