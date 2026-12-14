@@ -90,4 +90,31 @@ void RunDetectorTests() {
         Detection d = Detect(f, FovRect(64, 64, 63, 63, 0, 0), &purple, 1, 3, false);
         CHECK(d.found && d.cx > 30.0f && d.cx < 32.0f && d.cy > 30.0f && d.cy < 32.0f);
     }
+    {   // bounding box tracks the full component (for head aiming later)
+        Frame f = MakeFrame(64, 64);
+        for (int y = 20; y <= 22; ++y) for (int x = 40; x <= 42; ++x) Put(f, x, y, 204, 51, 255);
+        Detection d = Detect(f, FovRect(64, 64, 63, 63, 0, 0), &purple, 1, 3, false);
+        CHECK(d.found && d.top_y == 20 && d.bottom_y == 22);
+    }
+    {   // gap bridging joins two fragments but keeps true pixel stats
+        Frame f = MakeFrame(64, 64);
+        for (int y = 30; y <= 31; ++y) {
+            for (int x = 28; x <= 30; ++x) Put(f, x, y, 204, 51, 255);   // 6 px
+            for (int x = 34; x <= 36; ++x) Put(f, x, y, 204, 51, 255);   // 6 px, 3 px hole
+        }
+        // Each fragment is below min_pixels=9, so only the merged component passes.
+        CHECK(!Detect(f, FovRect(64, 64, 63, 63, 0, 0), &purple, 1, 9, false, 0).found);
+        Detection d = Detect(f, FovRect(64, 64, 63, 63, 0, 0), &purple, 1, 9, false, 2);
+        CHECK(d.found && d.pixels == 12);                  // original pixels, not halo
+        CHECK(d.cx > 31.0f && d.cx < 33.0f && d.cy > 29.5f && d.cy < 31.5f);
+        CHECK(d.top_y == 30 && d.bottom_y == 31);
+    }
+    {   // a 1 px break is already merged at gap 1
+        Frame f = MakeFrame(64, 64);
+        for (int x = 20; x <= 30; ++x) Put(f, x, 32, 204, 51, 255);
+        for (int x = 32; x <= 42; ++x) Put(f, x, 32, 204, 51, 255);
+        CHECK(Detect(f, FovRect(64, 64, 63, 63, 0, 0), &purple, 1, 9, false, 0).pixels == 11);
+        Detection d = Detect(f, FovRect(64, 64, 63, 63, 0, 0), &purple, 1, 9, false, 1);
+        CHECK(d.found && d.pixels == 22);
+    }
 }

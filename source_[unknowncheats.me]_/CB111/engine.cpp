@@ -223,13 +223,13 @@ void Engine::Loop() {
                     const RectI aim_roi = FovRect(frame->width, frame->height, cfg.fov_w, cfg.fov_h,
                                                   cfg.fov_off_x, cfg.fov_off_y);
                     aim_det = Detect(*frame, aim_roi, ranges, range_count, cfg.min_pixels,
-                                     cfg.fov_shape == 1);
+                                     cfg.fov_shape == 1, cfg.detect_gap);
                 }
                 if (cfg.mode != 1) {   // trigger allowed: small crosshair box
                     const RectI trig_roi = FovRect(frame->width, frame->height,
                                                    cfg.trigger_fov_w, cfg.trigger_fov_h, 0, 0);
                     trigger_det = Detect(*frame, trig_roi, ranges, range_count, cfg.min_pixels,
-                                         false);
+                                         false, cfg.detect_gap);
                 }
                 detect_us_window_ += std::chrono::duration<double, std::micro>(
                                          std::chrono::steady_clock::now() - detect_start).count();

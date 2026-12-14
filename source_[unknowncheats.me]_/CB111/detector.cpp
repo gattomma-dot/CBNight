@@ -7,10 +7,23 @@
 
 namespace {
 
+struct ComponentStats {
+    double sum_x = 0.0;
+    double sum_y = 0.0;
+    int count = 0;
+    float min_dist2 = std::numeric_limits<float>::max();
+    int min_y = std::numeric_limits<int>::max();
+    int max_y = std::numeric_limits<int>::min();
+};
+
 // Scratch buffers reused across calls: detection runs once per frame, and
 // allocating a few hundred KB per frame would add avoidable CPU load.
 thread_local std::vector<uint8_t> g_mask;
+thread_local std::vector<uint8_t> g_dilated;
+thread_local std::vector<uint8_t> g_dilate_scratch;
+thread_local std::vector<int> g_labels;
 thread_local std::vector<int> g_stack;
+thread_local std::vector<ComponentStats> g_stats;
 
 } // namespace
 
@@ -28,7 +41,7 @@ RectI FovRect(int frame_w, int frame_h, int fov_w, int fov_h, int off_x, int off
 }
 
 Detection Detect(const Frame& frame, const RectI& roi, const cb::HsvRange* ranges, int range_count,
-                 int min_pixels, bool circular) {
+                 int min_pixels, bool circular, int gap_px) {
     Detection out;
     if (frame.width <= 0 || frame.height <= 0 || frame.stride <= 0 || frame.bgra.empty()) return out;
     if (!ranges || range_count <= 0) return out;
@@ -41,6 +54,7 @@ Detection Detect(const Frame& frame, const RectI& roi, const cb::HsvRange* range
 
     const int w = x1 - x0;
     const int h = y1 - y0;
+    const size_t pixels = static_cast<size_t>(w) * static_cast<size_t>(h);
     const float center_x = roi.x + roi.w * 0.5f;
     const float center_y = roi.y + roi.h * 0.5f;
     const float radius = (std::min)(roi.w, roi.h) * 0.5f;
@@ -49,7 +63,7 @@ Detection Detect(const Frame& frame, const RectI& roi, const cb::HsvRange* range
     // Pass 1: boolean mask of matching pixels inside the ROI. RgbMatchesAny
     // rejects dark/desaturated pixels before the hue conversion, which is what
     // keeps a 60-120 fps engine affordable on an old CPU.
-    g_mask.assign(static_cast<size_t>(w) * static_cast<size_t>(h), 0);
+    g_mask.assign(pixels, 0);
     int total_matches = 0;
     for (int y = y0; y < y1; ++y) {
         const uint8_t* row = frame.bgra.data() + static_cast<size_t>(y) * frame.stride;
@@ -67,26 +81,65 @@ Detection Detect(const Frame& frame, const RectI& roi, const cb::HsvRange* range
     }
     if (total_matches < min_pixels) return out;
 
-    // Pass 2: 8-connected components. Pick the component whose nearest pixel is
-    // closest to the ROI centre, then return its full centroid. Averaging only a
-    // fixed 13x13 window around one seed (the old method) biased the centre
-    // toward the nearest outline edge and missed most of a thin silhouette.
-    double best_sum_x = 0.0, best_sum_y = 0.0;
-    int best_count = 0;
-    float best_dist2 = std::numeric_limits<float>::max();
+    // Optional gap bridging. The dilation is used only for grouping: a thin
+    // Valorant outline broken into pieces by 4:2:0 JPEG and scaling becomes one
+    // component, while centroid, pixel count and bounding box below still use
+    // only the original matching pixels. This is the useful part of the Python
+    // reference's cv2.dilate(5), without its 8-neighbour halo inflating stats.
+    const int gap = (std::max)(0, (std::min)(gap_px, 16));
+    const std::vector<uint8_t>* label_mask = &g_mask;
+    if (gap > 0) {
+        // Square-kernel dilation is separable: one horizontal and one vertical
+        // pass give the same result as `gap` full 3x3 passes, at O(pixels)
+        // regardless of radius. This keeps the bridge affordable at 120 fps.
+        g_dilated.assign(g_mask.begin(), g_mask.end());
+        g_dilate_scratch.resize(pixels);
 
+        for (int y = 0; y < h; ++y) {
+            const size_t row = static_cast<size_t>(y) * w;
+            int last = -gap - 1;
+            for (int x = 0; x < w; ++x) {
+                if (g_dilated[row + x] != 0) last = x;
+                g_dilate_scratch[row + x] = (x - last <= gap) ? 1 : 0;
+            }
+            last = w + gap;
+            for (int x = w - 1; x >= 0; --x) {
+                if (g_dilated[row + x] != 0) last = x;
+                if (last - x <= gap) g_dilate_scratch[row + x] = 1;
+            }
+        }
+        g_dilated.swap(g_dilate_scratch);
+
+        for (int x = 0; x < w; ++x) {
+            int last = -gap - 1;
+            for (int y = 0; y < h; ++y) {
+                const size_t index = static_cast<size_t>(y) * w + x;
+                if (g_dilated[index] != 0) last = y;
+                g_dilate_scratch[index] = (y - last <= gap) ? 1 : 0;
+            }
+            last = h + gap;
+            for (int y = h - 1; y >= 0; --y) {
+                const size_t index = static_cast<size_t>(y) * w + x;
+                if (g_dilated[index] != 0) last = y;
+                if (last - y <= gap) g_dilate_scratch[index] = 1;
+            }
+        }
+        g_dilated.swap(g_dilate_scratch);
+        label_mask = &g_dilated;
+    }
+
+    // Pass 2: label 8-connected components on the (optionally bridged) mask.
+    g_labels.assign(pixels, 0);
+    int label_count = 0;
     for (int sy = 0; sy < h; ++sy) {
         for (int sx = 0; sx < w; ++sx) {
             const size_t seed = static_cast<size_t>(sy) * w + sx;
-            if (g_mask[seed] != 1) continue;
+            if ((*label_mask)[seed] == 0 || g_labels[seed] != 0) continue;
 
+            ++label_count;
             g_stack.clear();
             g_stack.push_back(static_cast<int>(seed));
-            g_mask[seed] = 2;
-
-            double sum_x = 0.0, sum_y = 0.0;
-            int count = 0;
-            float min_dist2 = std::numeric_limits<float>::max();
+            g_labels[seed] = label_count;
 
             while (!g_stack.empty()) {
                 const int index = g_stack.back();
@@ -94,40 +147,68 @@ Detection Detect(const Frame& frame, const RectI& roi, const cb::HsvRange* range
                 const int yy = index / w;
                 const int xx = index - yy * w;
 
-                sum_x += static_cast<double>(x0 + xx);
-                sum_y += static_cast<double>(y0 + yy);
-                ++count;
-
-                const float dx = static_cast<float>(x0 + xx) + 0.5f - center_x;
-                const float dy = static_cast<float>(y0 + yy) + 0.5f - center_y;
-                const float d2 = dx * dx + dy * dy;
-                if (d2 < min_dist2) min_dist2 = d2;
-
                 for (int ny = (std::max)(0, yy - 1); ny <= (std::min)(h - 1, yy + 1); ++ny) {
+                    const size_t row = static_cast<size_t>(ny) * w;
                     for (int nx = (std::max)(0, xx - 1); nx <= (std::min)(w - 1, xx + 1); ++nx) {
-                        const size_t next = static_cast<size_t>(ny) * w + nx;
-                        if (g_mask[next] == 1) {
-                            g_mask[next] = 2;
+                        const size_t next = row + nx;
+                        if ((*label_mask)[next] != 0 && g_labels[next] == 0) {
+                            g_labels[next] = label_count;
                             g_stack.push_back(static_cast<int>(next));
                         }
                     }
                 }
             }
+        }
+    }
+    if (label_count == 0) return out;
 
-            if (count >= min_pixels && min_dist2 < best_dist2) {
-                best_dist2 = min_dist2;
-                best_count = count;
-                best_sum_x = sum_x;
-                best_sum_y = sum_y;
-            }
+    // Pass 3: accumulate the original (non-dilated) pixels per label. A label
+    // may cover several bridged fragments; its stats stay the true silhouette.
+    g_stats.assign(static_cast<size_t>(label_count) + 1, ComponentStats{});
+    for (int yy = 0; yy < h; ++yy) {
+        const size_t row = static_cast<size_t>(yy) * w;
+        for (int xx = 0; xx < w; ++xx) {
+            const size_t index = row + xx;
+            if (g_mask[index] == 0) continue;
+            const int label = g_labels[index];
+            if (label <= 0) continue;
+
+            ComponentStats& s = g_stats[static_cast<size_t>(label)];
+            const float px = static_cast<float>(x0 + xx) + 0.5f;
+            const float py = static_cast<float>(y0 + yy) + 0.5f;
+            const float dx = px - center_x;
+            const float dy = py - center_y;
+            const float dist2 = dx * dx + dy * dy;
+
+            // Same integer-coordinate centroid convention as the old detector;
+            // only the bridging above is new, so aim behaviour is unchanged.
+            s.sum_x += static_cast<double>(x0 + xx);
+            s.sum_y += static_cast<double>(y0 + yy);
+            ++s.count;
+            if (dist2 < s.min_dist2) s.min_dist2 = dist2;
+            if (y0 + yy < s.min_y) s.min_y = y0 + yy;
+            if (y0 + yy > s.max_y) s.max_y = y0 + yy;
         }
     }
 
-    if (best_count < min_pixels || best_count == 0) return out;
+    int best_label = 0;
+    float best_dist2 = std::numeric_limits<float>::max();
+    for (int label = 1; label <= label_count; ++label) {
+        const ComponentStats& s = g_stats[static_cast<size_t>(label)];
+        if (s.count < min_pixels) continue;
+        if (s.min_dist2 < best_dist2) {
+            best_dist2 = s.min_dist2;
+            best_label = label;
+        }
+    }
+    if (best_label == 0) return out;
 
+    const ComponentStats& best = g_stats[static_cast<size_t>(best_label)];
     out.found = true;
-    out.cx = static_cast<float>(best_sum_x / best_count);
-    out.cy = static_cast<float>(best_sum_y / best_count);
-    out.pixels = best_count;
+    out.cx = static_cast<float>(best.sum_x / best.count);
+    out.cy = static_cast<float>(best.sum_y / best.count);
+    out.pixels = best.count;
+    out.top_y = best.min_y;
+    out.bottom_y = best.max_y;
     return out;
 }

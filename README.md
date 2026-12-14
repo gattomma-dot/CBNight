@@ -61,13 +61,22 @@ reply draining) and the aim/trigger decision core. The last run: **152 checks,
 `CB.ini` is written next to `CB.exe` on exit and loaded on start. Defaults are tuned
 for Valorant: sensitivity `0.40`, hFOV `103°` at 1920 px, video coverage `0` (full
 game width), aim FOV `160 × 160`, trigger FOV `32 × 32` (centred on the crosshair),
-trigger cooldown `103 ms` (Vandal), tolerance `12`, minimum `3` pixels, decode scale
-`1/2`. All three color presets (purple, yellow, yellow 2) are enabled and matched
-simultaneously.
+trigger cooldown `103 ms` (Vandal), tolerance `12`, minimum `3` pixels, detection
+gap `2`, decode scale `1/2`. All three color presets (purple, yellow, yellow 2) are
+enabled and matched simultaneously.
 
 `Tolerance` widens the saturation/value bounds of every preset (not the hue band).
 A value around `20–30` recovers the blended outline edges left by JPEG 4:2:0 chroma
 subsampling and OBS scaling; `0` keeps the raw preset ranges.
+
+`Join gaps` (Main tab) bridges small holes in a thin outline before the pixels are
+grouped into components. The value is a radius in decoded video pixels: `2` (the
+default) joins two fragments separated by up to about 4 px, `4` by up to 8 px. It is
+the useful idea from the Python 2PC reference's `cv2.dilate(5)`, but the dilation is
+used only for grouping: centroid, pixel count and bounding box are computed on the
+original matches, so the halo cannot inflate the target or the trigger. Raise it to
+`3–5` if the outline flickers; lower it if two nearby enemies merge into one target.
+`0` disables the bridge.
 
 The aim and trigger use **separate FOV boxes**:
 
@@ -186,7 +195,7 @@ The only navigation is the icon rail on the left; the header shows the page name
 
 | Tab | Contents |
 | --- | --- |
-| Main | master enable, mode (trigger/aim/both), three HSV presets with live swatches and `Pick` eyedropper, color tolerance (S/V), min pixels |
+| Main | master enable, mode (trigger/aim/both), three HSV presets with live swatches and `Pick` eyedropper, color tolerance (S/V), min pixels, join gaps |
 | Monitor | live packets/FPS/age, skipped/incomplete/bad decode counters, aim+trigger targets and centroids, engine loop/detect/binds timing, bot/aim/trigger inputs, MAKCU button mask, received frame and bot view |
 | Trigger | weapon preset (cooldown/hold), cooldown, hold, random jitter, click count, trigger FOV width/height, test click |
 | Aim | sensitivity, resolution preset, hFOV, video coverage (full game or crop), smoothing, max step (counts), segments, aim FOV size/offset/shape |
@@ -221,9 +230,10 @@ trigger box (only modes that permit aim/trigger run their pass). Each pass:
 
 1. Builds a boolean HSV mask. `RgbMatchesAny` computes only max/min first and skips
    the hue conversion for dark/desaturated pixels, which is most of a game frame.
-2. Finds 8-connected components and picks the one whose nearest pixel is closest to
-   the FOV centre, then returns the **full component centroid**. The old
-   seed+13×13-window method pulled the centroid toward the nearest outline edge.
+2. Optionally dilates the mask with the **Join gaps** radius so fragments of one
+   outline become a single component, then finds 8-connected components and picks
+   the one whose nearest pixel is closest to the FOV centre. The returned centroid,
+   pixel count and bounding box use only the original matching pixels.
 3. Requires `min_pixels` for the chosen component.
 
 The colour tolerance widens S/V so blended outline pixels survive 4:2:0 chroma
@@ -231,12 +241,13 @@ subsampling and OBS scaling. The eyedropper samples the most saturated pixel in 
 7×7 neighbourhood, so a click near (not exactly on) a thin outline still yields a
 useful colour.
 
-Measured on the development machine with a synthetic game-like frame, three ranges
-(160/320/480 px): **0.23 / 0.92 / 2.04 ms per detect**; the old detector took
+Measured on the development machine with a synthetic game-like frame and three ranges
+(160/320/480 px), no bridge: **0.30 / 1.02 / 2.28 ms per detect**; with the default
+`Join gaps = 2`: **0.40 / 1.49 / 3.02 ms**. The old nearest-pixel detector took
 **0.33 / 1.31 / 3.00 ms**. On a much older CPU expect roughly 3–4× those times. A
-320×320 aim FOV at 120 fps therefore needs about 11% of a modern core, but can be a
-third of an old one: if `detect ms/s` is high, drop OBS to 60 fps or the crop to
-160×160 before raising the decode scale.
+160×160 aim FOV at 120 fps needs about 0.4 ms per detect (5% of a modern core); a
+full 320×320 FOV with the bridge costs about 1.5 ms. If `detect ms/s` is high, drop
+OBS to 60 fps or the crop to 160×160 before raising the decode scale.
 
 ## Test sender
 
@@ -265,7 +276,7 @@ times under live traffic to cover the UI's `Apply`/`Disconnect` path.
 
 Verified on this machine (no MAKCU on hand, so the hardware items stay open):
 
-- `tests\run.bat`: **152 checks, 0 failures**.
+- `tests\run.bat`: **162 checks, 0 failures**.
 - Release build: clean, no warnings.
 - `tools\run_video_check.bat`: **187 frames in 3 s (63 fps), skipped 0, incomplete 0,
   bad decode 0, 640×360**, 10/10 shutdown cycles clean.

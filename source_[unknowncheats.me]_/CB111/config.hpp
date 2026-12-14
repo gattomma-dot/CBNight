@@ -26,6 +26,7 @@ struct Config {
     int mode = 2;                 // 0 trigger, 1 aim, 2 both
     float tolerance = 12.0f;
     int min_pixels = 3;
+    int detect_gap = 2;           // px of outline break to bridge before grouping
     ColorPreset colors[3];
 
     // Trigger

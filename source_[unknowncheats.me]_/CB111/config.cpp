@@ -95,6 +95,7 @@ void SanitizeConfig(Config& c) {
     c.mode = ClampInt(c.mode, 0, 2);
     c.tolerance = ClampFloat(c.tolerance, 0.0f, 50.0f);
     c.min_pixels = ClampInt(c.min_pixels, 1, 200);
+    c.detect_gap = ClampInt(c.detect_gap, 0, 12);
     for (ColorPreset& color : c.colors) SanitizeRange(color.range);
 
     c.trigger_cooldown_ms = ClampInt(c.trigger_cooldown_ms, 1, 2000);
@@ -148,6 +149,7 @@ bool ConfigLoad(const char* path, Config& out) {
         else if (key == "mode") c.mode = ToInt(val);
         else if (key == "tolerance") c.tolerance = ToFloat(val);
         else if (key == "min_pixels") c.min_pixels = ToInt(val);
+        else if (key == "detect_gap") c.detect_gap = ToInt(val);
         else if (key == "trigger_cooldown_ms") c.trigger_cooldown_ms = ToInt(val);
         else if (key == "hold_ms") c.hold_ms = ToInt(val);
         else if (key == "hold_rand_ms") c.hold_rand_ms = ToInt(val);
@@ -197,6 +199,7 @@ bool ConfigSave(const char* path, const Config& in) {
     file << "mode=" << in.mode << "\n";
     file << "tolerance=" << std::fixed << in.tolerance << "\n";
     file << "min_pixels=" << in.min_pixels << "\n";
+    file << "detect_gap=" << in.detect_gap << "\n";
     for (int i = 0; i < 3; ++i) {
         const ColorPreset& p = in.colors[i];
         file << "color" << i << "=" << (p.enabled ? 1 : 0) << ','
@@ -261,6 +264,7 @@ void ConfigStore::UpdateDelta(const Config& base, const Config& next) {
     CB_TAKE(mode);
     CB_TAKE(tolerance);
     CB_TAKE(min_pixels);
+    CB_TAKE(detect_gap);
     CB_TAKE(trigger_cooldown_ms);
     CB_TAKE(hold_ms);
     CB_TAKE(hold_rand_ms);

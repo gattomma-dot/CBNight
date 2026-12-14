@@ -889,18 +889,23 @@ namespace UIRenderer {
             changed = true;
         if (StepperRow(layout, "Min pixels", "MinPixels", 496, cfg.min_pixels, 1, 50, "px"))
             changed = true;
+        if (SliderRow(layout, "Join gaps", "DetectGap", 536, cfg.detect_gap, 0, 12, "%d px"))
+            changed = true;
 
         const EngineStats engine = ctx.engine ? ctx.engine->Stats() : EngineStats{};
-        ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(540)));
+        ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(580)));
         ImGui::TextColored(UITheme::kMuted, "Engine %d fps · %llu frames · %llu detections",
                            engine.fps, static_cast<unsigned long long>(engine.frames),
                            static_cast<unsigned long long>(engine.detections));
 
-        ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(566)));
+        ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(606)));
         ImGui::TextColored(UITheme::kMuted, "%s",
                            state.pick_preset >= 0
                                ? "Eyedropper armed: click the preview on the Video tab."
                                : "Tolerance widens S/V of every preset; 20-30 helps compressed streams.");
+        ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(630)));
+        ImGui::TextColored(UITheme::kMuted,
+                           "Join gaps bridges broken outline pixels (JPEG): 2-4 is usually enough, 0 = off.");
 
         if (changed) ctx.cfg->UpdateDelta(base, cfg);
     }
