@@ -22,7 +22,6 @@
 # logs/temp
 *.log
 *.tmp
-t.obj
 
 # user/IDE
 *.user
@@ -45,8 +44,12 @@ tools/*.obj
 # archives
 *.zip
 
-# local scratch
-/source2/
+# local scratch / references (untracked)
+references/source2/
 
 # local tool state
 .superpowers/
+
+*.zip
+CBNight-release.zip
+

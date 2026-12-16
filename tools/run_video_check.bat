@@ -12,9 +12,9 @@ if not exist fake_sender.exe (
 )
 
 cl /nologo /std:c++20 /EHsc /W3 ^
-   /I"..\source_[unknowncheats.me]_\CB111" ^
+   /I"..\src" ^
    /Fe:video_check.exe video_check.cpp ^
-   "..\source_[unknowncheats.me]_\CB111\video.cpp" ^
+   "..\src\video.cpp" ^
    /link ws2_32.lib windowscodecs.lib ole32.lib >build_check.log
 if errorlevel 1 (type build_check.log & exit /b 1)
 
