@@ -923,9 +923,6 @@ void RunAssistTests() {
                         static_cast<double>(r.final_error_px),
                         static_cast<double>(r.final_y_px),
                         static_cast<double>(r.max_abs_y_px));
-            // A zero-deadband preset can be physically unimprovable below one
-            // native count even though the controller has converged and is
-            // holding. Accept either explicit on-target or a sub-count residual.
             CHECK(r.on_target_ms >= 0 || r.final_error_px <= 1.0f);
             CHECK(r.first_move_ms >= 0);
             CHECK(r.final_error_px < 8.0f);

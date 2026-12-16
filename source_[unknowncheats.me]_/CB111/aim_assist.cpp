@@ -323,37 +323,13 @@ void AimAssist::Observe(const AimObservation& observation, std::int64_t now_ms, 
     // Angular deadband with hysteresis. Entering the inner circle stops
     // pursuit and starts the hand-over window; leaving the outer circle
     // resumes it without resetting the planner or the Renderer.
-    const float px_per_count = PixelsPerCount(observation);
     const float deadband = tuning_.deadband_px;
     const float hysteresis = (std::max)(deadband, tuning_.hysteresis_px);
     const float radius = std::sqrt(observation.error_x_px * observation.error_x_px +
                                    observation.error_y_px * observation.error_y_px);
     last_radius_px_ = radius;
-    // Integer mouse reports cannot improve a residual when no whole-count
-    // correction can place the crosshair inside the deadband. This prevents a
-    // sub-count residue from trapping pursuit/handover forever while still
-    // allowing any correction that can actually reach the deadband.
     const bool within_deadband = deadband > 0.0f && radius <= deadband;
-    bool unimprovable = false;
-    if (!within_deadband && deadband > 0.0f && px_per_count > 0.0f) {
-        const auto best_axis = [&](float err_px) {
-            const float counts = err_px / px_per_count;
-            const int rounded = static_cast<int>(std::lround(counts));
-            // Consider the nearest integer count and its neighbor in case
-            // rounding lands on the wrong side of the deadband boundary.
-            float best = std::fabs(err_px);
-            for (int d = -1; d <= 1; ++d) {
-                const float r = err_px - static_cast<float>(rounded + d) * px_per_count;
-                best = (std::min)(best, std::fabs(r));
-            }
-            return best;
-        };
-        const float best_x = best_axis(observation.error_x_px);
-        const float best_y = best_axis(observation.error_y_px);
-        const float best_radius = std::sqrt(best_x * best_x + best_y * best_y);
-        unimprovable = best_radius > deadband;
-    }
-    const bool effectively_on_target = within_deadband || unimprovable;
+    const bool effectively_on_target = within_deadband;
     // Corrections below the deadband are handled by the hand-over branch.
     // When no deadband is configured, require at least one video pixel so
     // sub-pixel residual noise does not churn corrections forever.
@@ -532,28 +508,18 @@ void AimAssist::SubmitPendingTarget(std::int64_t now_ms) {
     // The preset strength shapes the first flick of an acquisition. Once that
     // flick has been committed, later corrections remove kCorrectionGain of
     // the settled residual so every preset centers without the planner's own
-    // overshoot growing into a swing.
+    // overshoot growing into a swing. For a final 1-2 native-count micro
+    // residual, keep the full configured gain so the planner receives a whole
+    // count to emit instead of an attenuated sub-count that rounds to no move.
     const float configured = static_cast<float>(tuning_.assist_pct) / 100.0f;
-    const float gain = have_submitted_target_ ? kCorrectionGain : configured;
+    const float ppc = last_pixels_per_count_ > 0.0f ? last_pixels_per_count_ : 0.0f;
+    const float rem_native = ppc > 0.0f ? (last_radius_px_ / ppc) : (last_radius_px_ > 0.0f ? 1000.0f : 0.0f);
+    const float gain = have_submitted_target_
+        ? ((rem_native > 2.0f) ? kCorrectionGain : configured)
+        : configured;
     float aim_x = anchor_x + gain * (pending_target_x_ - anchor_x);
     float aim_y = anchor_y + gain * (pending_target_y_ - anchor_y);
 
-    // Snap the delta to whole native counts. ABCurves/common counts can express
-    // sub-count targets that the integer mouse-report renderer cannot realize;
-    // snapping makes the planned target match what the hardware can actually do
-    // and avoids zero-render correction loops on sub-count residuals.
-    const double native_rad = NativeRadiansPerCount(tuning_.sens);
-    if (native_rad > 0.0) {
-        const double common_per_native = native_rad / kCommonRadians;
-        const auto snap_axis = [&](float anchor, float aim) {
-            const double delta_common = static_cast<double>(aim - anchor);
-            const double delta_native = delta_common / common_per_native;
-            const double snapped = std::round(delta_native) * common_per_native;
-            return static_cast<float>(static_cast<double>(anchor) + snapped);
-        };
-        aim_x = snap_axis(anchor_x, aim_x);
-        aim_y = snap_axis(anchor_y, aim_y);
-    }
 
     if (!session_.SubmitAbsolute(aim_x, aim_y, capture_us, receipt_us)) {
         status_ = session_.Status();
