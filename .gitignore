@@ -1,18 +1,49 @@
-﻿*.zip
-/source2/
+﻿# build outputs
+/build/
+**/build/
 **/x64/
 **/.vs/
 **/obj/
-*.user
-*.suo
+**/Debug/
+**/Release/
+
+# binaries / artifacts
+*.exe
+*.dll
+*.pdb
+*.ilk
 *.ipdb
 *.iobj
+*.obj
+*.lib
+*.exp
+*.o
+
+# logs/temp
+*.log
+*.tmp
+t.obj
+
+# user/IDE
+*.user
+*.suo
+*.vcxproj.user
+
+# test runtime
 **/tests/*.exe
 **/tests/*.obj
 **/tests/build.log
 **/tests/*.ini
+
+# local tools artifacts
 tools/build.log
 tools/build_sender.log
 tools/build_check.log
 tools/*.exe
 tools/*.obj
+
+# archives
+*.zip
+
+# local scratch
+/source2/
