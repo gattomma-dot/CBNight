@@ -69,12 +69,6 @@
       <AdditionalDependencies>d3d11.lib;dxgi.lib;d3dcompiler.lib;ws2_32.lib;windowscodecs.lib;ole32.lib;setupapi.lib;winmm.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <UACExecutionLevel>RequireAdministrator</UACExecutionLevel>
     </Link>
-    <PostBuildEvent>
-      <Command>copy /Y "$(ProjectDir)third_party\abcurves_lib\abcurves.dll" "$(OutDir)abcurves.dll"
-copy /Y "%SystemRoot%\System32\msvcp140.dll" "$(OutDir)msvcp140.dll"
-copy /Y "%SystemRoot%\System32\vcruntime140.dll" "$(OutDir)vcruntime140.dll"
-copy /Y "%SystemRoot%\System32\vcruntime140_1.dll" "$(OutDir)vcruntime140_1.dll"</Command>
-    </PostBuildEvent>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
     <ClCompile>
@@ -95,12 +89,6 @@ copy /Y "%SystemRoot%\System32\vcruntime140_1.dll" "$(OutDir)vcruntime140_1.dll"
       <AdditionalDependencies>d3d11.lib;dxgi.lib;d3dcompiler.lib;ws2_32.lib;windowscodecs.lib;ole32.lib;setupapi.lib;winmm.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <UACExecutionLevel>RequireAdministrator</UACExecutionLevel>
     </Link>
-    <PostBuildEvent>
-      <Command>copy /Y "$(ProjectDir)third_party\abcurves_lib\abcurves.dll" "$(OutDir)abcurves.dll"
-copy /Y "%SystemRoot%\System32\msvcp140.dll" "$(OutDir)msvcp140.dll"
-copy /Y "%SystemRoot%\System32\vcruntime140.dll" "$(OutDir)vcruntime140.dll"
-copy /Y "%SystemRoot%\System32\vcruntime140_1.dll" "$(OutDir)vcruntime140_1.dll"</Command>
-    </PostBuildEvent>
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="main.cpp" />
@@ -128,7 +116,10 @@ copy /Y "%SystemRoot%\System32\vcruntime140_1.dll" "$(OutDir)vcruntime140_1.dll"
     <ClInclude Include="aim_assist.hpp" />
     <ClInclude Include="assist_fade.hpp" />
     <ClInclude Include="aim_stream.hpp" />
+    <ClInclude Include="aim_trail.hpp" />
+    <ClInclude Include="assist_presets.hpp" />
     <ClInclude Include="bind_tracker.hpp" />
+    <ClInclude Include="lock_policy.hpp" />
     <ClInclude Include="capture_overlay.hpp" />
     <ClInclude Include="config.hpp" />
     <ClInclude Include="detector.hpp" />
@@ -146,4 +137,18 @@ copy /Y "%SystemRoot%\System32\vcruntime140_1.dll" "$(OutDir)vcruntime140_1.dll"
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>
+  <Target Name="CopyRuntime" AfterTargets="Build">
+    <PropertyGroup>
+      <!-- MSBuild for .NET Framework is 32-bit: System32 is redirected to
+           SysWOW64, which may not contain all x64 CRT DLLs. Sysnative reaches
+           the real System32 from a 32-bit process; 64-bit MSBuild falls back
+           to System32 directly. -->
+      <CbSystemDir Condition="Exists('$(SystemRoot)\Sysnative\vcruntime140_1.dll')">$(SystemRoot)\Sysnative</CbSystemDir>
+      <CbSystemDir Condition="'$(CbSystemDir)' == ''">$(SystemRoot)\System32</CbSystemDir>
+    </PropertyGroup>
+    <Copy SourceFiles="$(ProjectDir)third_party\abcurves_lib\abcurves.dll"
+          DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="$(CbSystemDir)\msvcp140.dll;$(CbSystemDir)\vcruntime140.dll;$(CbSystemDir)\vcruntime140_1.dll"
+          DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
+  </Target>
 </Project>

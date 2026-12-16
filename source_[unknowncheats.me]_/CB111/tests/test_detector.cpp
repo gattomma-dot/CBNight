@@ -117,4 +117,72 @@ void RunDetectorTests() {
         Detection d = Detect(f, FovRect(64, 64, 63, 63, 0, 0), &purple, 1, 9, false, 1);
         CHECK(d.found && d.pixels == 22);
     }
+    {   // Aim regression: a 7 px neck gap splits the head from the torso. At
+        // the config default (2 px) the nearest component is the torso, so the
+        // head anchor is chest height. At the 4 px aim floor the head joins the
+        // torso and the anchor remains on the head.
+        Frame f = MakeFrame(64, 64);
+        for (int y = 10; y <= 12; ++y)
+            for (int x = 27; x <= 33; ++x) Put(f, x, y, 204, 51, 255);   // head
+        for (int y = 20; y <= 40; ++y)
+            for (int x = 28; x <= 35; ++x) Put(f, x, y, 204, 51, 255);   // torso
+
+        const RectI roi = FovRect(64, 64, 63, 63, 0, 0);
+        const Detection split = Detect(f, roi, &purple, 1, 3, false, 2);
+        CHECK(split.found && split.top_y == 20);
+
+        const Detection joined = Detect(f, roi, &purple, 1, 3, false, 4);
+        CHECK(joined.found && joined.top_y == 10);
+        CHECK(joined.pixels == 21 + 8 * 21);
+        CHECK(joined.bottom_y == 40);
+    }
+    {   // Aim regression: a detached arm sliver under the crosshair must not
+        // beat a full silhouette elsewhere in the FOV. Trigger detection keeps
+        // the original nearest-component choice; assisted aim (aim_head=true)
+        // drops the tiny fragment and anchors on the real silhouette's head.
+        Frame f = MakeFrame(64, 64);
+        for (int x = 31; x <= 33; ++x) Put(f, x, 31, 204, 51, 255);       // 3 px arm sliver
+        for (int y = 8; y <= 10; ++y)
+            for (int x = 10; x <= 14; ++x) Put(f, x, y, 204, 51, 255);    // head 15 px
+        for (int y = 19; y <= 26; ++y)
+            for (int x = 10; x <= 14; ++x) Put(f, x, y, 204, 51, 255);    // torso 40 px
+
+        const RectI roi = FovRect(64, 64, 63, 63, 0, 0);
+        const Detection trig = Detect(f, roi, &purple, 1, 3, false, 4, false);
+        CHECK(trig.found && trig.pixels == 3 && trig.top_y == 31);
+
+        const Detection aim = Detect(f, roi, &purple, 1, 3, false, 4, true);
+        CHECK(aim.found && aim.pixels == 55);
+        CHECK(aim.top_y == 8 && aim.bottom_y == 26);
+        CHECK(aim.cy > 16.0f && aim.cy < 24.0f);
+    }
+    {   // Aim regression: a head fragment detached from a wider, lower torso is
+        // grouped with it for the bounding box, while cx follows the topmost
+        // (head) fragment rather than the torso/union centroid.
+        Frame f = MakeFrame(64, 64);
+        for (int y = 6; y <= 10; ++y)
+            for (int x = 20; x <= 24; ++x) Put(f, x, y, 204, 51, 255);    // head centre x=22
+        for (int y = 23; y <= 31; ++y)
+            for (int x = 27; x <= 33; ++x) Put(f, x, y, 204, 51, 255);    // torso centre x=30
+
+        const RectI roi = FovRect(64, 64, 63, 63, 0, 0);
+        const Detection plain = Detect(f, roi, &purple, 1, 3, false, 4, false);
+        CHECK(plain.found && plain.top_y == 23);
+
+        const Detection aim = Detect(f, roi, &purple, 1, 3, false, 4, true);
+        CHECK(aim.found && aim.pixels == 25 + 63);
+        CHECK(aim.top_y == 6 && aim.bottom_y == 31);
+        CHECK(aim.cx > 21.5f && aim.cx < 22.5f);
+
+        // Two complete silhouettes farther apart horizontally stay separate:
+        // the near one wins on its own bbox instead of averaging both.
+        Frame two = MakeFrame(64, 64);
+        for (int y = 10; y <= 30; ++y) {
+            for (int x = 28; x <= 32; ++x) Put(two, x, y, 204, 51, 255);
+            for (int x = 4; x <= 8; ++x) Put(two, x, y, 204, 51, 255);
+        }
+        const Detection near_aim = Detect(two, roi, &purple, 1, 3, false, 4, true);
+        CHECK(near_aim.found && near_aim.cx > 29.0f && near_aim.cx < 31.0f);
+        CHECK(near_aim.top_y == 10 && near_aim.bottom_y == 30);
+    }
 }

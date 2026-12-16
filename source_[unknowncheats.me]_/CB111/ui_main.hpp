@@ -1,8 +1,10 @@
 #pragma once
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -12,6 +14,7 @@
 #include "imgui/imgui.h"
 #include "imgui/imgui_internal.h"
 
+#include "assist_presets.hpp"
 #include "config.hpp"
 #include "detector.hpp"
 #include "engine.hpp"
@@ -24,6 +27,17 @@
 
 namespace UIRenderer {
     using UITheme::Px;
+
+    // The crop's angular width follows the perspective projection, not the
+    // linear width fraction. A 320 px crop of a 1920 px 103-degree view is
+    // ~23.7 degrees wide, not 17.2.
+    inline float CoverDegrees(const cb::Config& cfg, int cover_px) {
+        if (cfg.game_width <= 0 || cfg.hfov <= 0.0f || cover_px <= 0) return 0.0f;
+        constexpr double kPi = 3.14159265358979323846;
+        const double half = static_cast<double>(cfg.hfov) * kPi / 360.0;
+        const double ratio = static_cast<double>(cover_px) / cfg.game_width;
+        return static_cast<float>(2.0 * std::atan(ratio * std::tan(half)) * 180.0 / kPi);
+    }
 
     struct Context {
         cb::ConfigStore* cfg = nullptr;
@@ -48,6 +62,9 @@ namespace UIRenderer {
         int64_t last_port_enum_ms = 0;
         char bind_ip[64] = "0.0.0.0";
         bool bind_ip_init = false;
+        ImGuiID stepper_edit_id = 0;      // StepperRow currently being typed into
+        char stepper_edit_buffer[16] = {};
+        bool stepper_edit_focus = false;
     };
 
     inline MenuState& State() { static MenuState state; return state; }
@@ -225,13 +242,64 @@ namespace UIRenderer {
         ImGui::EndDisabled();
         ImGui::PopButtonRepeat();
         ImGui::PopStyleColor(3);
+
+        // The middle of the row is an editable value: click it to type digits
+        // directly, or keep using the -/+ buttons. The numeric text is only
+        // replaced by an input while this row owns the edit.
+        const ImGuiID edit_id = ImGui::GetID("##type");
+        const float center_left = pos.x + Px(40);
+        const float center_right = layout.right - Px(40);
+        const ImVec2 center_pos(center_left, pos.y);
+        const ImVec2 center_size(center_right - center_left, Px(32));
+        if (State().stepper_edit_id == edit_id) {
+            constexpr float kEditWidth = 96.0f;
+            ImGui::SetCursorScreenPos(
+                ImVec2(center_left + (center_size.x - Px(kEditWidth)) * 0.5f, pos.y));
+            ImGui::SetNextItemWidth(Px(kEditWidth));
+            ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(1, 1, 1, 0.05f));
+            ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(1, 1, 1, 0.07f));
+            ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(1, 1, 1, 0.07f));
+            ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0, 0, 0, 0));
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(Px(6), Px(8)));
+            if (State().stepper_edit_focus) {
+                ImGui::SetKeyboardFocusHere();
+                State().stepper_edit_focus = false;
+            }
+            ImGui::InputText("##type", State().stepper_edit_buffer,
+                             sizeof(State().stepper_edit_buffer),
+                             ImGuiInputTextFlags_CharsDecimal |
+                                 ImGuiInputTextFlags_EnterReturnsTrue |
+                                 ImGuiInputTextFlags_AutoSelectAll);
+            const bool edited = ImGui::IsItemDeactivatedAfterEdit();
+            const bool done = ImGui::IsItemDeactivated();
+            ImGui::PopStyleVar();
+            ImGui::PopStyleColor(4);
+            if (done) {
+                if (edited && State().stepper_edit_buffer[0] != '\0') {
+                    value = std::atoi(State().stepper_edit_buffer);
+                    value = (std::max)(min_value, (std::min)(value, max_value));
+                }
+                State().stepper_edit_id = 0;
+            }
+        } else {
+            ImGui::SetCursorScreenPos(center_pos);
+            ImGui::InvisibleButton("##value", center_size);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Click to type a value");
+            if (ImGui::IsItemClicked(0)) {
+                State().stepper_edit_id = edit_id;
+                State().stepper_edit_focus = true;
+                std::snprintf(State().stepper_edit_buffer,
+                              sizeof(State().stepper_edit_buffer), "%d", value);
+            }
+            char text[32];
+            std::snprintf(text, sizeof(text), "%d %s", value, suffix);
+            const float text_width = ImGui::CalcTextSize(text).x;
+            draw->AddText(ImVec2((pos.x + layout.right - text_width) * 0.5f, pos.y + Px(7)),
+                          ImGui::GetColorU32(UITheme::kText), text);
+        }
+
         ImGui::PopID();
         value = (std::max)(min_value, (std::min)(value, max_value));
-        char text[32];
-        std::snprintf(text, sizeof(text), "%d %s", value, suffix);
-        float text_width = ImGui::CalcTextSize(text).x;
-        draw->AddText(ImVec2((pos.x + layout.right - text_width) * 0.5f, pos.y + Px(7)),
-                      ImGui::GetColorU32(UITheme::kText), text);
         return value != previous;
     }
 
@@ -905,7 +973,7 @@ namespace UIRenderer {
                                : "Tolerance widens S/V of every preset; 20-30 helps compressed streams.");
         ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(630)));
         ImGui::TextColored(UITheme::kMuted,
-                           "Join gaps bridges broken outline pixels (JPEG): 2-4 is usually enough, 0 = off.");
+                           "Join gaps = outline bridging (JPEG), 0 = off. Aim uses at least 4 px; the trigger uses this value.");
 
         if (changed) ctx.cfg->UpdateDelta(base, cfg);
     }
@@ -1000,45 +1068,72 @@ namespace UIRenderer {
             changed = true;
         {
             const int cover_px = cfg.source_game_width > 0 ? cfg.source_game_width : cfg.game_width;
-            const float cover_deg = cfg.game_width > 0
-                                        ? cfg.hfov * static_cast<float>(cover_px) /
-                                              static_cast<float>(cfg.game_width)
-                                        : 0.0f;
+            const float cover_deg = CoverDegrees(cfg, cover_px);
             ImGui::SetCursorScreenPos(ImVec2(left.left, left.origin.y + Px(274)));
             ImGui::TextColored(UITheme::kMuted, "Covers %d px = %.1f° · 0 = full game",
                                cover_px, cover_deg);
         }
-        if (SliderRow(left, "Max step", "MaxStep", 308, cfg.aim_max_step, 1, 500, "%d ct"))
-            changed = true;
 
-        RowLabel(left, "Model", 348);
+        RowLabel(left, "Model", 308);
         const char* models[] = { "8 ms", "16 ms", "32 ms" };
         int model_index = cfg.aim_model_ms == 8 ? 0 : (cfg.aim_model_ms == 32 ? 2 : 1);
-        if (ComboField(left, "Model", 348, model_index, models, 3)) {
+        if (ComboField(left, "Model", 308, model_index, models, 3)) {
             cfg.aim_model_ms = model_index == 0 ? 8 : (model_index == 2 ? 32 : 16);
             changed = true;
         }
-        if (SliderRow(left, "Latency comp.", "Latency", 388, cfg.aim_latency_ms,
+        if (SliderRow(left, "Latency comp.", "Latency", 348, cfg.aim_latency_ms,
                       0, 300, "%d ms"))
             changed = true;
-        if (SliderRow(left, "Humanize", "Humanize", 428, cfg.aim_humanize_ms,
+        if (SliderRow(left, "Humanize", "Humanize", 388, cfg.aim_humanize_ms,
                       10, 250, "%d ms"))
             changed = true;
-        if (SliderRow(left, "Assist", "Assist", 468, cfg.aim_assist_pct,
+        if (SliderRow(left, "Assist", "Assist", 428, cfg.aim_assist_pct,
                       0, 100, "%d%%"))
             changed = true;
-        if (SliderRow(left, "Target hold", "Hold", 508, cfg.aim_hold_ms,
+        if (SliderRow(left, "Target hold", "Hold", 468, cfg.aim_hold_ms,
                       0, 500, "%d ms"))
             changed = true;
-        if (ToggleRow(left, "Lock axes", "Lock", 548, cfg.aim_lock_mouse))
+        if (ToggleRow(left, "Lock axes", "Lock", 508, cfg.aim_lock_mouse))
             changed = true;
 
-        ImGui::SetCursorScreenPos(ImVec2(left.left, left.origin.y + Px(584)));
-        ImGui::TextColored(UITheme::kMuted,
-                           "Latency predicts the target at execution time.");
+        ImGui::SetCursorScreenPos(ImVec2(left.left, left.origin.y + Px(544)));
+        ImGui::TextColored(UITheme::kMuted, "Assist presets");
+
+        const float preset_gap = Px(6);
+        const float preset_w =
+            (left.right - left.left - preset_gap * (cb::kAssistPresetCount - 1)) /
+            static_cast<float>(cb::kAssistPresetCount);
+        for (int i = 0; i < cb::kAssistPresetCount; ++i) {
+            const cb::AssistPreset& preset = cb::kAssistPresets[i];
+            const bool active = cb::AssistPresetMatches(cfg, preset);
+            ImGui::SetCursorScreenPos(
+                ImVec2(left.left + static_cast<float>(i) * (preset_w + preset_gap),
+                       left.origin.y + Px(568)));
+            if (active) {
+                ImGui::PushStyleColor(ImGuiCol_Button, UITheme::kAccent);
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered,
+                                      ImVec4(0.51f, 0.41f, 1.0f, 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_ButtonActive,
+                                      ImVec4(0.36f, 0.27f, 0.82f, 1.0f));
+            }
+            char label[64];
+            std::snprintf(label, sizeof(label), "%s##Preset%d", preset.name, i);
+            if (ImGui::Button(label, ImVec2(preset_w, Px(28)))) {
+                cb::ApplyAssistPreset(cfg, preset);
+                changed = true;
+            }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", preset.detail);
+            if (active) ImGui::PopStyleColor(3);
+        }
+
         ImGui::SetCursorScreenPos(ImVec2(left.left, left.origin.y + Px(602)));
-        ImGui::TextColored(UITheme::kMuted,
-                           "Assist fades over Humanize, then manual input resumes.");
+        if (cfg.aim_lock_mouse) {
+            ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.45f, 1.0f),
+                               "Lock axes ON · experimental, can freeze the mouse");
+        } else {
+            ImGui::TextColored(UITheme::kMuted,
+                               "Presets set model, latency, settle, assist, hold and band.");
+        }
 
         Section(right, "Target filtering", 82);
         if (FloatRow(right, "Deadband", "Deadband", 124, cfg.aim_deadband_px,
@@ -1081,18 +1176,28 @@ namespace UIRenderer {
                       engine.profile_embedded ? "embedded profile" : "CB.profile");
         ImGui::TextColored(UITheme::kMuted, "%s", line);
         ImGui::SetCursorScreenPos(ImVec2(right.left, right.origin.y + Px(586)));
-        std::snprintf(line, sizeof(line), "State %s · %s · weight %.0f%%",
+        std::snprintf(line, sizeof(line), "State %s · %s · hand-over %.0f%%",
                       engine.aim_engaged ? "engaged" : "idle",
                       engine.aim_assisted ? "assisting"
                                           : (engine.aim_deadband ? "deadband" : "manual"),
                       engine.aim_weight * 100.0f);
         ImGui::TextColored(engine.aim_engaged ? UITheme::kText : UITheme::kMuted, "%s", line);
         ImGui::SetCursorScreenPos(ImVec2(right.left, right.origin.y + Px(606)));
-        std::snprintf(line, sizeof(line), "%llu reports sent · %s",
+        std::snprintf(line, sizeof(line), "%llu generated · %llu sent · %d pending · %llu dropped",
+                      static_cast<unsigned long long>(engine.aim_generated),
                       static_cast<unsigned long long>(engine.aim_reports),
-                      engine.mouse_locked ? "axes locked" : "axes free");
+                      engine.aim_pending,
+                      static_cast<unsigned long long>(engine.aim_dropped));
         ImGui::TextColored(UITheme::kMuted, "%s", line);
         ImGui::SetCursorScreenPos(ImVec2(right.left, right.origin.y + Px(626)));
+        std::snprintf(line, sizeof(line), "ABCurves obs: %llu ok · %llu rejected (stale %llu, order %llu, dup %llu)",
+                      static_cast<unsigned long long>(engine.aim_accepted),
+                      static_cast<unsigned long long>(engine.aim_rejected),
+                      static_cast<unsigned long long>(engine.aim_stale),
+                      static_cast<unsigned long long>(engine.aim_order),
+                      static_cast<unsigned long long>(engine.aim_duplicate));
+        ImGui::TextColored(UITheme::kMuted, "%.110s", line);
+        ImGui::SetCursorScreenPos(ImVec2(right.left, right.origin.y + Px(646)));
         ImGui::TextColored(UITheme::kMuted, "%.96s", engine.aim_status.c_str());
 
         if (changed) ctx.cfg->UpdateDelta(base, cfg);
@@ -1204,7 +1309,7 @@ namespace UIRenderer {
                            "ABCurves %d ms · %s · assist %.0f%% · %llu reports · %.72s",
                            engine.aim_model_ms,
                            engine.aim_engaged ? "engaged" : "idle",
-                           engine.aim_weight * 100.0f,
+                           static_cast<double>(cfg.aim_assist_pct),
                            static_cast<unsigned long long>(engine.aim_reports),
                            engine.aim_status.c_str());
 
@@ -1219,7 +1324,7 @@ namespace UIRenderer {
         const ImVec2 right_max(layout.right, bottom);
 
         DrawPreviewBox(left_min, left_max, "Receiver frame");
-        DrawPreviewBox(right_min, right_max, "Bot view · green = matched pixels");
+        DrawPreviewBox(right_min, right_max, "Bot view · green = target · orange = ABCurves");
 
         if (!frame || frame->width <= 0 || frame->height <= 0) {
             ImGui::SetCursorScreenPos(ImVec2(left_min.x + Px(10), left_min.y + Px(30)));
@@ -1265,6 +1370,45 @@ namespace UIRenderer {
                               static_cast<float>(view.roi.y + view.roi.h)),
                           IM_COL32(160, 140, 255, 220), 0.0f, 0, Px(1.5f));
         }
+
+        // ABCurves trail: the engine stores the crosshair's recent movement in
+        // frame pixels relative to the centre. Old points drift away from the
+        // centre as the camera moves, leaving an orange path behind the aim.
+        if (engine.aim_trail_count > 0) {
+            const float cross_x = view.width * 0.5f;
+            const float cross_y = view.height * 0.5f;
+            // Draw the whole path. The old code reset the polyline whenever a
+            // point left the aim FOV, which turned any longer movement into a
+            // row of disconnected dashes. The FOV box is a detection region,
+            // not a clip rectangle for the diagnostic trail.
+            const std::int64_t trail_now = NowMs();
+            int previous = -1;
+            for (int i = 0; i < engine.aim_trail_count; ++i) {
+                const cb::AimTrailPoint& p = engine.aim_trail[i];
+                const float px = cross_x + p.x;
+                const float py = cross_y + p.y;
+                if (previous >= 0) {
+                    const cb::AimTrailPoint& q = engine.aim_trail[previous];
+                    const float age = std::clamp(
+                        static_cast<float>(trail_now - p.ms) /
+                            static_cast<float>(cb::AimTrail::kLifetimeMs),
+                        0.0f, 1.0f);
+                    const int alpha = static_cast<int>(255.0f * (1.0f - age) * 0.95f);
+                    const ImVec2 a = map(cross_x + q.x, cross_y + q.y);
+                    const ImVec2 b = map(px, py);
+                    draw->AddLine(a, b, IM_COL32(255, 90, 20, alpha / 4), Px(5.0f));
+                    draw->AddLine(a, b, IM_COL32(255, 145, 40, alpha), Px(2.0f));
+                }
+                previous = i;
+            }
+
+            const cb::AimTrailPoint& head = engine.aim_trail[engine.aim_trail_count - 1];
+            if (trail_now - head.ms < 250) {
+                draw->AddCircleFilled(map(cross_x, cross_y), Px(2.5f),
+                                      IM_COL32(255, 190, 80, 235));
+            }
+        }
+
         if (det_found && engine.det_pixels > 0) {
             const ImVec2 p = map(engine.det_cx, engine.det_cy);
             draw->AddCircle(p, Px(7), IM_COL32(80, 255, 130, 255), 20, Px(2.0f));
@@ -1363,10 +1507,7 @@ namespace UIRenderer {
         FramePtr latest = ctx.video ? ctx.video->Latest() : nullptr;
         const long long age = latest ? static_cast<long long>(NowMs() - latest->timestamp_ms) : -1;
         const int cover_px = cfg.source_game_width > 0 ? cfg.source_game_width : cfg.game_width;
-        const float cover_deg = cfg.game_width > 0
-                                    ? cfg.hfov * static_cast<float>(cover_px) /
-                                          static_cast<float>(cfg.game_width)
-                                    : 0.0f;
+        const float cover_deg = CoverDegrees(cfg, cover_px);
         ImGui::SetCursorScreenPos(ImVec2(layout.left, layout.origin.y + Px(350)));
         ImGui::TextColored(UITheme::kMuted,
                            "FPS %d · skipped %llu · incomplete %llu · bad decode %llu · %dx%d · covers %.1f°",
@@ -1438,7 +1579,8 @@ namespace UIRenderer {
             if (ctx.makcu) {
                 std::string error;
                 if (ctx.makcu->Connect(cfg.com_port, cfg.baud, &error))
-                    state.makcu_status = "Connected: " + ctx.makcu->Version();
+                    state.makcu_status = "Connected: " + ctx.makcu->Version() + " @ " +
+                                         std::to_string(ctx.makcu->Baud());
                 else
                     state.makcu_status = "Connect failed: " + error;
             }

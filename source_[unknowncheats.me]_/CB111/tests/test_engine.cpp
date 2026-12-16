@@ -13,7 +13,33 @@ static Detection Det(float cx, float cy) {
     return d;
 }
 
+static Detection DetBox(float cx, float cy, int top_y, int bottom_y) {
+    Detection d = Det(cx, cy);
+    d.top_y = top_y;
+    d.bottom_y = bottom_y;
+    return d;
+}
+
 void RunEngineTests() {
+    {   // The aim observation timestamp is the estimated camera pose behind
+        // the pixels, not the decode time. It must carry the same latency the
+        // host compensates; a genuinely older frame still wins.
+        CHECK(AimCaptureMs(100000, 100, 99998) == 99900);
+        CHECK(AimCaptureMs(100000, 0, 99998) == 99998);
+        CHECK(AimCaptureMs(100000, 100, 99800) == 99800);
+        CHECK(AimCaptureMs(100000, 300, 100050) == 99700);
+        CHECK(AimCaptureMs(100000, 100, 0) == 99900);
+    }
+
+    {   // Aim bridging never drops below 4 px, even when the operator lowers
+        // the shared "Join gaps" slider. The trigger keeps that value.
+        CHECK(AimDetectGap(0) == 4);
+        CHECK(AimDetectGap(2) == 4);
+        CHECK(AimDetectGap(3) == 4);
+        CHECK(AimDetectGap(4) == 4);
+        CHECK(AimDetectGap(9) == 9);
+    }
+
     cb::Config cfg = cb::DefaultConfig();
     cfg.mode = 2;
     cfg.enabled = true;
@@ -104,6 +130,27 @@ void RunEngineTests() {
         EngineOut down = Decide(cfg, Det(960, 580), none, b, 1920, 1080, st2, 16, false);
         CHECK(up.aim_error_y < 0.0f);
         CHECK(down.aim_error_y > 0.0f);
+    }
+    {   // Head anchor: the aim target is the upper part of the silhouette, not
+        // its centroid. Here the body centroid is 20 px below the crosshair but
+        // the head is above it, so the error must point up.
+        EngineState st; BindState b{true, false};
+        EngineOut o = Decide(cfg, DetBox(960, 560, 480, 620), none, b, 1920, 1080,
+                             st, 16, false);
+        CHECK(o.aim_error_px_y < 0.0f);
+        CHECK(o.aim_error_px_y > -60.0f);
+    }
+    {   // The lower-body outline frequently detaches from the torso component
+        // (more than the detector's 2 px bridge). The head top stays put, so the
+        // aim anchor must not jump with the centroid when that happens.
+        EngineState a, b2; BindState b{true, false};
+        const EngineOut full = Decide(cfg, DetBox(960, 560, 480, 620), none, b,
+                                      1920, 1080, a, 16, false);
+        const EngineOut torso = Decide(cfg, DetBox(960, 531, 480, 587), none, b,
+                                       1920, 1080, b2, 16, false);
+        CHECK(full.aim_error_px_y < 0.0f);
+        CHECK(torso.aim_error_px_y < 0.0f);
+        CHECK(std::fabs(full.aim_error_px_y - torso.aim_error_px_y) <= 8.0f);
     }
     {   // disabled config never fires or moves
         cb::Config off = cfg; off.enabled = false;

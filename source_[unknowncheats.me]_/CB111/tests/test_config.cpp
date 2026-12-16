@@ -1,3 +1,4 @@
+#include "../assist_presets.hpp"
 #include "../config.hpp"
 #include "test_util.hpp"
 #include <cstdio>
@@ -13,14 +14,32 @@ void RunConfigTests() {
     CHECK(d.source_game_width == 0);                // full game width by default
     CHECK(d.trigger_fov_w == 32 && d.trigger_fov_h == 32);
     CHECK(d.detect_gap == 2);                       // bridge small JPEG outline gaps
-    CHECK(d.aim_humanize_ms == 40);                 // assisted lock fades over 40 ms
-    CHECK(d.aim_assist_pct == 35);                  // conservative overall assistance
-    CHECK(d.aim_hold_ms == 80);                     // survive a short target loss
-    CHECK(d.aim_lock_mouse);                        // lock physical axes while assisting
+    CHECK(d.aim_humanize_ms == 25);                 // Strong preset settle
+    CHECK(d.aim_assist_pct == 60);                  // Strong preset assistance
+    CHECK(d.aim_hold_ms == 120);                    // survive a short target loss
+    CHECK(!d.aim_lock_mouse);                       // opt-in: never freeze the mouse by default
     CHECK(d.aim_model_ms == 16);                    // default embedded ABCurves model
     CHECK(d.aim_latency_ms == 100);                 // dual-PC pipeline estimate
-    CHECK(d.aim_deadband_px > 1.9f && d.aim_deadband_px < 2.1f);
-    CHECK(d.aim_hysteresis_px > 5.9f && d.aim_hysteresis_px < 6.1f);
+    CHECK(d.aim_max_step == 90);
+    CHECK(d.aim_deadband_px > 1.4f && d.aim_deadband_px < 1.6f);
+    CHECK(d.aim_hysteresis_px > 3.9f && d.aim_hysteresis_px < 4.1f);
+    CHECK(cb::AssistPresetMatches(d, cb::kAssistPresets[2]));   // Strong is the new default
+    CHECK(cb::kAssistPresetCount == 4);
+    for (int i = 0; i < cb::kAssistPresetCount; ++i) {
+        const cb::AssistPreset& p = cb::kAssistPresets[i];
+        CHECK(p.model_ms == 8 || p.model_ms == 16 || p.model_ms == 32);
+        CHECK(p.assist_pct >= 0 && p.assist_pct <= 100);
+        CHECK(p.humanize_ms >= 10 && p.humanize_ms <= 250);
+        CHECK(p.deadband_px <= p.hysteresis_px);
+        CHECK(!p.lock_mouse);   // axis lock stays opt-in on every preset
+    }
+    for (int i = 0; i < cb::kAssistPresetCount; ++i) {
+        cb::Config preset_cfg = cb::DefaultConfig();
+        cb::ApplyAssistPreset(preset_cfg, cb::kAssistPresets[i]);
+        CHECK(cb::AssistPresetMatches(preset_cfg, cb::kAssistPresets[i]));
+        cb::SanitizeConfig(preset_cfg);
+        CHECK(cb::AssistPresetMatches(preset_cfg, cb::kAssistPresets[i]));
+    }
     CHECK(d.colors[0].enabled && d.colors[1].enabled && d.colors[2].enabled);
     CHECK(d.aim_bind.kind == 1 && d.aim_bind.key == 2);
     CHECK(d.toggle_bind.mode == 1);
@@ -67,6 +86,24 @@ void RunConfigTests() {
     CHECK(out.aim_hysteresis_px > 7.4f && out.aim_hysteresis_px < 7.6f);
     std::remove(kPath);
 
+    {   // The old default lock froze real mice: pre-rev files migrate to off.
+        std::ofstream old_cfg("test_lock_migrate.ini");
+        old_cfg << "aim_lock_mouse=1\n";
+        old_cfg.close();
+        cb::Config old;
+        CHECK(cb::ConfigLoad("test_lock_migrate.ini", old));
+        CHECK(!old.aim_lock_mouse);
+        std::remove("test_lock_migrate.ini");
+
+        cb::Config optin = cb::DefaultConfig();
+        optin.aim_lock_mouse = true;
+        CHECK(cb::ConfigSave("test_lock_migrate.ini", optin));
+        cb::Config loaded;
+        CHECK(cb::ConfigLoad("test_lock_migrate.ini", loaded));
+        CHECK(loaded.aim_lock_mouse);   // an explicit post-upgrade opt-in survives
+        std::remove("test_lock_migrate.ini");
+    }
+
     cb::ConfigStore store(cb::DefaultConfig());
     CHECK(store.Snapshot().port == 1234);
     store.Edit([](cb::Config& c) { c.port = 5555; });
@@ -105,7 +142,7 @@ void RunConfigTests() {
         CHECK(bad.trigger_fov_w >= 1 && bad.trigger_fov_h >= 1);
         CHECK(bad.detect_gap >= 0 && bad.detect_gap <= 12);
         CHECK(bad.aim_humanize_ms == 250 && bad.aim_assist_pct == 0);
-        CHECK(bad.aim_hold_ms == 500 && bad.aim_lock_mouse);
+        CHECK(bad.aim_hold_ms == 500 && !bad.aim_lock_mouse);   // pre-rev migration
         CHECK(bad.aim_model_ms == 16 && bad.aim_latency_ms == 300);
         CHECK(bad.aim_deadband_px == 80.0f && bad.aim_hysteresis_px == 80.0f);
         CHECK(bad.colors[0].range.h_low <= bad.colors[0].range.h_high);

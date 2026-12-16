@@ -7,7 +7,8 @@ cl /nologo /std:c++20 /EHsc /W3 /D_CRT_SECURE_NO_WARNINGS ^
    /Fe:test_all.exe ^
    test_main.cpp test_hsv.cpp test_reassembler.cpp test_config.cpp ^
    test_valorant.cpp test_detector.cpp test_makcu_proto.cpp test_engine.cpp ^
-   test_abcurves.cpp test_fade.cpp test_assist.cpp test_stream.cpp ^
+   test_abcurves.cpp test_fade.cpp test_assist.cpp test_stream.cpp test_trail.cpp ^
+   test_lock_policy.cpp ^
    ..\config.cpp ..\detector.cpp ..\engine_core.cpp ^
    ..\abcurves_lib.cpp ..\abcurves_session.cpp ..\assist_fade.cpp ^
    ..\aim_assist.cpp ..\aim_stream.cpp ^

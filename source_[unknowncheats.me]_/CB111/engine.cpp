@@ -131,9 +131,27 @@ void Engine::Start() {
     lock_x_ = false;
     lock_y_ = false;
     last_link_ = false;
-    if (makcu_ && makcu_->Connected()) {
-        makcu_->Send(cb::makcu::CmdLockX(0));
-        makcu_->Send(cb::makcu::CmdLockY(0));
+    lock_policy_.Reset();
+    last_sent_count_ = 0;
+    last_motion_ms_ = 0;
+    last_unlock_ms_ = 0;
+    ForceMouseUnlock();
+
+    // Diagnostic trace: one line per second with the full aim pipeline state.
+    // This separates "no target", "bind not held", "planner rejected the
+    // observation", "planner produced nothing" and "MAKCU write failed".
+    const std::string diag_path = ExeDir() + "CB-diag.log";
+    diag_file_ = std::fopen(diag_path.c_str(), "w");
+    diag_lines_ = 0;
+    last_diag_ms_ = NowMs();
+    if (diag_file_) {
+        const std::string exe_dir = ExeDir();
+        std::fprintf(diag_file_,
+                     "# CB diagnostics: one line per second; time is the engine "
+                     "steady clock in ms\n");
+        std::fprintf(diag_file_, "# exe=%s ini=%sCB.ini\n", exe_dir.c_str(),
+                     exe_dir.c_str());
+        std::fflush(diag_file_);
     }
 
     // ABCurves DLL sits beside the exe. A missing DLL is reported in the UI
@@ -168,6 +186,8 @@ void Engine::Start() {
         if (!makcu_ || !makcu_->Connected()) return false;
         return makcu_->Send(cb::makcu::CmdMove(dx, dy));
     });
+    // Start() opens a new send generation with zeroed cumulative totals.
+    ResetAimTrail();
 
     stop_.store(false);
     running_.store(true);
@@ -180,11 +200,22 @@ void Engine::Start() {
 
 void Engine::Stop() {
     stop_.store(true);
+
+    // Halt injected traffic first, then write an unconditional release even if
+    // the engine thread is still blocked inside a planner call. Send() is
+    // serialised by the device writer mutex, so this is safe from the UI thread.
+    aim_stream_.Stop();
+    if (makcu_ && makcu_->Connected()) {
+        makcu_->Send(cb::makcu::CmdLockX(0));
+        makcu_->Send(cb::makcu::CmdLockY(0));
+    }
     if (thread_.joinable()) thread_.join();
     aim_stream_.Stop();
 
-    // Stop any injected motion before releasing the physical axes.
-    SetMouseLock(false);
+    // The cached flags can be wrong if a setter was dropped; release again
+    // after the loop has stopped touching them.
+    lock_policy_.Reset();
+    ForceMouseUnlock();
     aim_assist_.End(NowMs());
     aim_assist_.Shutdown();
     was_aim_engaged_ = false;
@@ -193,6 +224,10 @@ void Engine::Stop() {
     if (holding_) {
         if (makcu_) makcu_->Send(cb::makcu::CmdButton(1, 0));
         holding_ = false;
+    }
+    if (diag_file_) {
+        std::fclose(diag_file_);
+        diag_file_ = nullptr;
     }
     running_.store(false);
 }
@@ -208,6 +243,9 @@ EngineStats Engine::Stats() const {
 }
 
 void Engine::SetMouseLock(bool on) {
+    // A shutdown that starts mid-iteration must never re-acquire the lock
+    // after Stop() has already sent its unconditional release.
+    if (stop_.load()) on = false;
     if (!makcu_ || !makcu_->Connected()) {
         lock_x_ = false;
         lock_y_ = false;
@@ -217,10 +255,28 @@ void Engine::SetMouseLock(bool on) {
     if (on) {
         if (!lock_x_ && makcu_->Send(cb::makcu::CmdLockX(1))) lock_x_ = true;
         if (!lock_y_ && makcu_->Send(cb::makcu::CmdLockY(1))) lock_y_ = true;
-    } else {
-        if (lock_x_ && makcu_->Send(cb::makcu::CmdLockX(0))) lock_x_ = false;
-        if (lock_y_ && makcu_->Send(cb::makcu::CmdLockY(0))) lock_y_ = false;
+        return;
     }
+
+    // A cached "off" does not prove the firmware is unlocked: a setter can be
+    // written to the port and still be ignored. Resend the release pair
+    // whenever one axis is marked locked, and once per second as a heartbeat.
+    const std::int64_t now = NowMs();
+    const bool retry = lock_x_ || lock_y_;
+    if (!retry && now - last_unlock_ms_ < 1000) return;
+    ForceMouseUnlock();
+}
+
+void Engine::ForceMouseUnlock() {
+    if (!makcu_ || !makcu_->Connected()) {
+        lock_x_ = false;
+        lock_y_ = false;
+        return;
+    }
+    // Send both even if the cached state already says unlocked.
+    if (makcu_->Send(cb::makcu::CmdLockX(0))) lock_x_ = false;
+    if (makcu_->Send(cb::makcu::CmdLockY(0))) lock_y_ = false;
+    last_unlock_ms_ = NowMs();
 }
 
 void Engine::Loop() {
@@ -240,13 +296,14 @@ void Engine::Loop() {
         if (link != last_link_) {
             if (link) {
                 // A fresh link may preserve the device-side lock state.
-                makcu_->Send(cb::makcu::CmdLockX(0));
-                makcu_->Send(cb::makcu::CmdLockY(0));
                 lock_x_ = false;
                 lock_y_ = false;
+                ForceMouseUnlock();
             } else {
                 lock_x_ = false;
                 lock_y_ = false;
+                lock_policy_.Reset();
+                last_motion_ms_ = 0;
                 aim_assist_.End(now);
                 aim_stream_.Clear();
                 was_aim_engaged_ = false;
@@ -315,6 +372,7 @@ void Engine::Loop() {
             fresh_detection = true;
             last_frame_w_ = frame->width;
             last_frame_h_ = frame->height;
+            last_frame_ts_ms_ = frame->timestamp_ms > 0 ? frame->timestamp_ms : now;
             last_frame_ms_ = now;
             have_last_frame_ = true;
 
@@ -333,7 +391,8 @@ void Engine::Loop() {
                     const RectI aim_roi = FovRect(frame->width, frame->height, cfg.fov_w, cfg.fov_h,
                                                   cfg.fov_off_x, cfg.fov_off_y);
                     fresh_aim = Detect(*frame, aim_roi, ranges, range_count, cfg.min_pixels,
-                                       cfg.fov_shape == 1, cfg.detect_gap);
+                                       cfg.fov_shape == 1, AimDetectGap(cfg.detect_gap),
+                                       true);
                 }
                 if (cfg.mode != 1) {   // trigger allowed: small crosshair box
                     const RectI trig_roi = FovRect(frame->width, frame->height,
@@ -387,24 +446,50 @@ void Engine::Loop() {
             observation.error_y_px = out.aim_error_px_y;
             observation.frame_w = frame_w;
             observation.frame_h = frame_h;
+            observation.game_width = out.aim_game_width;
+            observation.cover_width_game_px = out.aim_cover_width_game_px;
+            observation.game_hfov_deg = out.aim_game_hfov_deg;
             observation.video_hfov_deg = out.aim_video_hfov_deg;
-            observation.capture_ms = now;
+            // The image is latency_ms old even though the receiver stamps it
+            // after decode. Use the same age the host compensates for.
+            observation.capture_ms =
+                AimCaptureMs(now, cfg.aim_latency_ms, last_frame_ts_ms_);
             observation.receipt_ms = now;
+            if (observation.capture_ms > observation.receipt_ms)
+                observation.capture_ms = observation.receipt_ms;
             aim_assist_.Observe(observation, now, aim_held, tuning);
         }
         aim_assist_.Tick(now, aim_held, tuning);
 
-        // Lock before queueing new reports so the physical axes are quiet
-        // before the first injected count can reach the game.
-        SetMouseLock(aim_assist_.LockWanted());
+        if (aim_assist_.Engaged() && !was_aim_engaged_) ResetAimTrail();
+
+        // The lock follows reports that were actually written, not the mere
+        // existence of an engagement. A planner that stalls outside the
+        // deadband therefore releases the physical mouse after the short tail.
+        const std::uint64_t sent_count = aim_stream_.Sent();
+        if (sent_count != last_sent_count_) {
+            last_sent_count_ = sent_count;
+            last_motion_ms_ = now;
+        }
+        const bool lock_now = lock_policy_.Update(now, aim_assist_.LockWanted(),
+                                                  last_motion_ms_);
+        SetMouseLock(lock_now);
+
         aim_assist_.Pump(now, aim_stream_.Pending(), tuning,
                          [this](std::int64_t due_ms, int dx, int dy) {
                              aim_stream_.PushAt(due_ms, dx, dy);
                          });
 
         const bool aim_engaged = aim_assist_.Engaged();
-        if (was_aim_engaged_ && !aim_engaged) aim_stream_.Clear();
+        if (was_aim_engaged_ && !aim_engaged) {
+            aim_stream_.Clear();
+            last_motion_ms_ = 0;
+            lock_policy_.Reset();
+            SetMouseLock(false);
+        }
         was_aim_engaged_ = aim_engaged;
+        UpdateAimTrail(now);
+        WriteDiagnostics(cfg, now, fresh_detection, out, binds);
 
         if (link && out.fire && !holding_) HandleFire(cfg, now);
 
@@ -420,7 +505,8 @@ void Engine::Loop() {
     }
 
     aim_stream_.Clear();
-    SetMouseLock(false);
+    lock_policy_.Reset();
+    ForceMouseUnlock();
     aim_assist_.End(NowMs());
     aim_assist_.Shutdown();
     was_aim_engaged_ = false;
@@ -481,6 +567,17 @@ void Engine::UpdateStats(int64_t now_ms, bool frame_seen, const Detection& det,
     stats_.aim_weight = aim_weight;
     stats_.mouse_locked = mouse_locked;
     stats_.aim_reports = aim_reports;
+    stats_.aim_generated = aim_assist_.Reports();
+    stats_.aim_pending = aim_stream_.Pending();
+    stats_.aim_dropped = aim_stream_.Dropped();
+    const cb::AbcurvesSession::Diagnostics diag = aim_assist_.Diagnostics();
+    stats_.aim_accepted = diag.accepted;
+    stats_.aim_rejected = diag.rejected;
+    stats_.aim_stale = diag.stale;
+    stats_.aim_order = diag.out_of_order;
+    stats_.aim_duplicate = diag.duplicates;
+    stats_.aim_last_rejection = diag.last_rejection;
+    stats_.aim_last_age_us = diag.last_age_us;
     stats_.aim_model_ms = aim_assist_.ModelMs();
 
     const std::string& aim_status = aim_assist_.Status();
@@ -490,6 +587,10 @@ void Engine::UpdateStats(int64_t now_ms, bool frame_seen, const Detection& det,
     const std::string& profile_status = aim_assist_.ProfileStatus();
     if (stats_.profile_status != profile_status) stats_.profile_status = profile_status;
     stats_.profile_embedded = aim_assist_.ProfileIsEmbedded();
+
+    stats_.aim_trail_count = aim_trail_.Count();
+    const cb::AimTrailPoint* trail = aim_trail_.Points();
+    for (int i = 0; i < stats_.aim_trail_count; ++i) stats_.aim_trail[i] = trail[i];
 
     if (now_ms - fps_window_start_ms_ >= 1000) {
         fps_ = static_cast<int>(fps_window_frames_);
@@ -502,4 +603,80 @@ void Engine::UpdateStats(int64_t now_ms, bool frame_seen, const Detection& det,
         bind_us_window_ = 0.0;
         fps_window_start_ms_ = now_ms;
     }
+}
+
+void Engine::WriteDiagnostics(const cb::Config& cfg, int64_t now_ms, bool frame_seen,
+                              const EngineOut& out, const BindState& binds) {
+    if (!diag_file_) return;
+    if (diag_lines_ > 0 && now_ms - last_diag_ms_ < 1000) return;
+    if (diag_lines_ >= 1800) {
+        std::fclose(diag_file_);
+        diag_file_ = nullptr;
+        return;
+    }
+    last_diag_ms_ = now_ms;
+
+    const cb::AbcurvesSession::Diagnostics diag = aim_assist_.Diagnostics();
+    std::fprintf(
+        diag_file_,
+        "t=%lld enabled=%d mode=%d source=%d makcu=%d baud=%d frame=%d aim_held=%d found=%d "
+        "err=%.2f,%.2f engaged=%d pursuing=%d handover=%d deadband=%d weight=%.2f "
+        "gen=%llu sent=%llu cmds=%llu failed=%llu pending=%d dropped=%llu "
+        "acc=%llu rej=%llu stale=%llu order=%llu dup=%llu obs_pending=%u "
+        "last_rej=%u age_us=%lld planner_us=%lld status=\"%.160s\"\n",
+        static_cast<long long>(now_ms), cfg.enabled ? 1 : 0, cfg.mode, cfg.source,
+        (makcu_ && makcu_->Connected()) ? 1 : 0, makcu_ ? makcu_->Baud() : 0,
+        frame_seen ? 1 : 0,
+        binds.aim_held ? 1 : 0, out.aim_found ? 1 : 0,
+        static_cast<double>(out.aim_error_px_x), static_cast<double>(out.aim_error_px_y),
+        aim_assist_.Engaged() ? 1 : 0, aim_assist_.Pursuing() ? 1 : 0,
+        aim_assist_.Handover() ? 1 : 0, aim_assist_.DeadbandActive() ? 1 : 0,
+        static_cast<double>(aim_assist_.Weight()),
+        static_cast<unsigned long long>(aim_assist_.Reports()),
+        static_cast<unsigned long long>(aim_stream_.Sent()),
+        static_cast<unsigned long long>(aim_stream_.Commands()),
+        static_cast<unsigned long long>(aim_stream_.Failed()),
+        aim_stream_.Pending(),
+        static_cast<unsigned long long>(aim_stream_.Dropped()),
+        static_cast<unsigned long long>(diag.accepted),
+        static_cast<unsigned long long>(diag.rejected),
+        static_cast<unsigned long long>(diag.stale),
+        static_cast<unsigned long long>(diag.out_of_order),
+        static_cast<unsigned long long>(diag.duplicates), diag.pending,
+        diag.last_rejection, static_cast<long long>(diag.last_age_us),
+        static_cast<long long>(aim_assist_.PlannerTimeUs()),
+        aim_assist_.Status().c_str());
+    std::fflush(diag_file_);
+    ++diag_lines_;
+}
+
+void Engine::ResetAimTrail() {
+    aim_trail_.Reset();
+    // Discard movement from a previous engagement instead of replaying it as
+    // one giant segment on the new one, and do not let an old send timestamp
+    // acquire the lock before this engagement's first report.
+    trail_cursor_.Reset(aim_stream_.Generation(), aim_stream_.SentDx(),
+                        aim_stream_.SentDy());
+    last_sent_count_ = aim_stream_.Sent();
+    last_motion_ms_ = 0;
+}
+
+void Engine::UpdateAimTrail(int64_t now_ms) {
+    const float pixels_per_count = aim_assist_.LastPixelsPerCount();
+    if (pixels_per_count <= 0.0f) {
+        // No calibration yet. Keep the cursor pinned so the first calibrated
+        // frame cannot replay the whole engagement as one jump.
+        trail_cursor_.Reset(aim_stream_.Generation(), aim_stream_.SentDx(),
+                            aim_stream_.SentDy());
+        aim_trail_.Prune(now_ms);
+        return;
+    }
+
+    const cb::AimTrailCursor::Delta delta =
+        trail_cursor_.Consume(aim_stream_.Generation(), aim_stream_.SentDx(),
+                              aim_stream_.SentDy());
+    if (delta.dx != 0 || delta.dy != 0) {
+        aim_trail_.AddCounts(delta.dx, delta.dy, pixels_per_count, now_ms);
+    }
+    aim_trail_.Prune(now_ms);
 }

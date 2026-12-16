@@ -71,6 +71,7 @@ bool AbcurvesLib::Load(const std::string& explicit_path, std::string* error) {
         if (!Bind(module, "abc_segment_required_capacity", api_.segment_required_capacity)) { missing = "abc_segment_required_capacity"; ok = false; break; }
         if (!Bind(module, "abc_segment_get_diagnostics", api_.segment_get_diagnostics)) { missing = "abc_segment_get_diagnostics"; ok = false; break; }
         if (!Bind(module, "abc_segment_get_state", api_.segment_get_state)) { missing = "abc_segment_get_state"; ok = false; break; }
+        if (!Bind(module, "abc_segment_render", api_.segment_render)) { missing = "abc_segment_render"; ok = false; break; }
         if (!Bind(module, "abc_renderer_create_embedded", api_.renderer_create_embedded)) { missing = "abc_renderer_create_embedded"; ok = false; break; }
         if (!Bind(module, "abc_renderer_destroy", api_.renderer_destroy)) { missing = "abc_renderer_destroy"; ok = false; break; }
         if (!Bind(module, "abc_renderer_set_profile", api_.renderer_set_profile)) { missing = "abc_renderer_set_profile"; ok = false; break; }

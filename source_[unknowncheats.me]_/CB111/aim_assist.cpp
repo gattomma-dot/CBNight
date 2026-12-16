@@ -9,7 +9,39 @@ namespace {
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kCommonRadians = 0.0003509487083280618;
 constexpr float kDegreesPerCountAtSensOne = 0.07f;
-constexpr int kLowWaterReports = 4;
+
+// ABCurves' low32 seed selects a humanization branch, including the initial
+// reaction delay. A time-derived seed made that delay random per engagement
+// (we measured 17..1425 ms for the same 8-common target), which is
+// unacceptable for an aim assist: some engagements appeared to do nothing for
+// over a second. Upstream's default seed starts in ~100 ms across the 8, 16
+// and 32 ms models and observation cadences from 8 to 33 ms. Keep it fixed;
+// the target geometry and the Renderer texture still vary the motion.
+constexpr std::uint64_t kPlannerSeed = 7;
+
+// Wait this much longer than the configured latency before trusting a frame
+// as describing a camera at rest. The real pipeline can be 100-250 ms deep
+// even when the latency setting is 100 ms. ABCurves also renders through a
+// 256-report humanization texture whose tail keeps moving after the planner
+// position stops, so the window is applied to both the planner position and
+// the observed residual before a correction is armed.
+constexpr std::int64_t kSettleWindowMarginMs = 150;
+// The learned planner never becomes bit-exact stationary: its hold state
+// micro-moves by a few common counts and the Renderer texture dithers by +-1
+// native count forever. Measure "settled" in common angular counts so a zoomed
+// crop and a full frame use the same physical tolerance.
+constexpr float kSettledMotionCounts = 6.0f;
+// Peak-to-peak residual drift over the settle window that still counts as
+// static (common angular counts).
+constexpr float kResidualStableCounts = 6.0f;
+// A frame gap longer than this starts a fresh residual observation window.
+constexpr std::int64_t kResidualGapResetMs = 150;
+// Once the first committed flick has settled, the next correction removes the
+// full measured residual. The settle gate itself prevents mid-flight
+// re-targeting and the planner's overshoot from compounding into a swing;
+// leaving a fixed fraction unapplied would keep the target outside the
+// deadband and cause repeat corrections.
+constexpr float kCorrectionGain = 1.0f;
 
 float ClampF(float value, float low, float high) {
     return value < low ? low : (value > high ? high : value);
@@ -22,7 +54,7 @@ int ClampI(int value, int low, int high) {
 AimAssistTuning Sanitize(AimAssistTuning tuning) {
     if (tuning.model_ms != 8 && tuning.model_ms != 16 && tuning.model_ms != 32)
         tuning.model_ms = 16;
-    tuning.humanize_ms = ClampI(tuning.humanize_ms, 1, 2000);
+    tuning.humanize_ms = ClampI(tuning.humanize_ms, 10, 250);
     tuning.assist_pct = ClampI(tuning.assist_pct, 0, 100);
     tuning.hold_ms = ClampI(tuning.hold_ms, 0, 3000);
     tuning.latency_ms = ClampI(tuning.latency_ms, 0, 300);
@@ -36,6 +68,44 @@ AimAssistTuning Sanitize(AimAssistTuning tuning) {
 double NativeRadiansPerCount(float sens) {
     return (kPi / 180.0) * static_cast<double>(kDegreesPerCountAtSensOne) *
            static_cast<double>(sens);
+}
+
+// Tangent of the angle subtended by one video pixel, per axis. The upstream
+// calibration uses the full game viewport HFOV and the number of game pixels
+// covered by the video width; using the crop's linear FOV fraction instead is
+// wrong because the projection is nonlinear (a 320 px crop of a 1920 px,
+// 103-degree view is ~23.7 degrees wide, not 17.2).
+bool PixelScale(const AimObservation& observation, double* scale_x, double* scale_y) {
+    if (!scale_x || !scale_y) return false;
+    if (observation.frame_w <= 0 || observation.frame_h <= 0) return false;
+
+    if (observation.game_width > 0 && observation.game_hfov_deg > 0.0f) {
+        const double cover = observation.cover_width_game_px > 0
+                                 ? static_cast<double>(observation.cover_width_game_px)
+                                 : static_cast<double>(observation.game_width);
+        const double tan_h = std::tan(static_cast<double>(observation.game_hfov_deg) *
+                                      kPi / 360.0);
+        // Square game pixels: the vertical focal scale equals the horizontal
+        // one, so the same tangent-per-video-pixel applies on both axes.
+        const double scale = 2.0 * cover * tan_h /
+                             (static_cast<double>(observation.frame_w) *
+                              static_cast<double>(observation.game_width));
+        *scale_x = scale;
+        *scale_y = scale;
+        return true;
+    }
+
+    if (observation.video_hfov_deg > 0.0f) {
+        const double hfov = static_cast<double>(observation.video_hfov_deg) * kPi / 180.0;
+        const double tan_h = std::tan(hfov * 0.5);
+        const double vfov = 2.0 * std::atan(
+            (static_cast<double>(observation.frame_h) /
+             static_cast<double>(observation.frame_w)) * tan_h);
+        *scale_x = (2.0 / static_cast<double>(observation.frame_w)) * tan_h;
+        *scale_y = (2.0 / static_cast<double>(observation.frame_h)) * std::tan(vfov * 0.5);
+        return true;
+    }
+    return false;
 }
 
 } // namespace
@@ -66,13 +136,23 @@ void AimAssist::Shutdown() {
     session_.Shutdown();
     lib_.Unload();
     engaged_ = false;
-    assist_active_ = false;
+    pursuing_ = false;
+    handover_ = false;
     on_target_ = false;
     have_target_ = false;
     planner_has_target_ = false;
+    have_pending_target_ = false;
+    have_submitted_target_ = false;
+    last_radius_px_ = 0.0f;
+    last_motion_ms_ = 0;
+    pending_reports_ = 0;
+    residual_window_.clear();
+    last_obs_ms_ = 0;
     fade_weight_ = 0.0f;
-    committed_.clear();
-    tracker_.Reset();
+    last_error_x_ = 0.0f;
+    last_error_y_ = 0.0f;
+    last_target_x_ = 0.0f;
+    last_target_y_ = 0.0f;
     status_ = "ABCurves: not loaded";
 }
 
@@ -112,9 +192,15 @@ bool AimAssist::StartEngagement(std::int64_t now_ms, const AimAssistTuning& tuni
         }
     }
 
-    const std::uint64_t seed = NextSeed(now_ms);
+    const std::uint64_t seed = kPlannerSeed;
+    // ABCurves' default is 250 ms. The latency slider is live and allows 300 ms,
+    // so every observation can be 300 ms old by construction. Size the fixed
+    // controller limit for that maximum plus a small scheduling margin; using
+    // the current slider value would reject frames as soon as the operator
+    // raises it mid-engagement.
+    const std::int64_t max_age_us = 350000;
     std::string detail;
-    if (!session_.Begin(seed, &detail)) {
+    if (!session_.Begin(seed, &detail, max_age_us)) {
         status_ = detail;
         return false;
     }
@@ -123,17 +209,27 @@ bool AimAssist::StartEngagement(std::int64_t now_ms, const AimAssistTuning& tuni
     session_.SetRadiansPerNativeCount(NativeRadiansPerCount(tuning_.sens));
 
     engaged_ = true;
-    assist_active_ = true;
+    pursuing_ = true;
+    handover_ = false;
     on_target_ = false;
     have_target_ = false;
     planner_has_target_ = false;
+    have_pending_target_ = false;
+    have_submitted_target_ = false;
+    last_radius_px_ = 0.0f;
+    last_motion_ms_ = 0;
+    pending_reports_ = 0;
+    residual_window_.clear();
+    last_obs_ms_ = 0;
     fade_weight_ = 1.0f;
     begin_ms_ = now_ms;
+    handover_start_ms_ = now_ms;
     last_target_ms_ = now_ms;
+    last_submit_ms_ = 0;
     last_error_x_ = 0.0f;
     last_error_y_ = 0.0f;
-    committed_.clear();
-    tracker_.Reset();
+    last_target_x_ = 0.0f;
+    last_target_y_ = 0.0f;
     status_ = "ABCurves: engaged · model " + std::to_string(tuning_.model_ms) + " ms";
     return true;
 }
@@ -142,14 +238,32 @@ void AimAssist::End(std::int64_t now_ms) {
     (void)now_ms;
     session_.End();
     engaged_ = false;
-    assist_active_ = false;
+    pursuing_ = false;
+    handover_ = false;
     on_target_ = false;
     have_target_ = false;
     planner_has_target_ = false;
+    have_pending_target_ = false;
+    have_submitted_target_ = false;
+    last_radius_px_ = 0.0f;
+    last_motion_ms_ = 0;
+    pending_reports_ = 0;
+    residual_window_.clear();
+    last_obs_ms_ = 0;
     fade_weight_ = 0.0f;
-    committed_.clear();
-    tracker_.Reset();
     status_ = "ABCurves: idle";
+}
+
+void AimAssist::BeginHandover(std::int64_t now_ms) {
+    pursuing_ = false;
+    handover_ = true;
+    handover_start_ms_ = now_ms;
+    have_pending_target_ = false;
+    // Keep have_submitted_target_: a hand-over is not a new acquisition. If the
+    // target later leaves the band, the next correction must use the damped
+    // correction gain, not the preset's first-flick strength again.
+    fade_weight_ = 1.0f;
+    status_ = "ABCurves: hand-over";
 }
 
 void AimAssist::Observe(const AimObservation& observation, std::int64_t now_ms, bool aim_held,
@@ -161,8 +275,8 @@ void AimAssist::Observe(const AimObservation& observation, std::int64_t now_ms, 
     tuning_ = Sanitize(tuning);
     if (!engaged_) {
         if (!observation.found) return;
-        // Starting inside the deadband would lock the mouse for a fade window
-        // without needing any correction. Wait until the target leaves it.
+        // Starting inside the deadband would lock the mouse without needing
+        // any correction. Wait until the target leaves it.
         if (tuning_.deadband_px > 0.0f) {
             const float radius = std::sqrt(observation.error_x_px * observation.error_x_px +
                                            observation.error_y_px * observation.error_y_px);
@@ -172,104 +286,195 @@ void AimAssist::Observe(const AimObservation& observation, std::int64_t now_ms, 
     }
 
     session_.SetRadiansPerNativeCount(NativeRadiansPerCount(tuning_.sens));
-    UpdateFade(now_ms);
-
-    // After the hand-over the engagement stays alive while the target remains
-    // in the FOV, but no further observations are submitted. Feeding a session
-    // whose planner is no longer being pumped would only fill the pending
-    // observation queue; the bind release or a real target loss ends it.
-    if (!assist_active_) {
-        if (observation.found) last_target_ms_ = now_ms;
-        return;
-    }
 
     if (!observation.found) {
         if (have_target_) {
             SubmitLoss(observation);
             have_target_ = false;
         }
+        have_pending_target_ = false;
+        have_submitted_target_ = false;
+        // Tick() owns the hold timer and ends the engagement if the target
+        // does not come back.
         return;
     }
+
+    last_target_ms_ = now_ms;
 
     if (!have_target_) {
         have_target_ = true;
         on_target_ = false;
         planner_has_target_ = false;
-        tracker_.Reset();
-    }
-    last_target_ms_ = now_ms;
-
-    // Target motion is estimated from consecutive detections. Our own assist
-    // moves the crosshair between frames, so the tracker receives the committed
-    // camera delta and adds it back before differencing; otherwise a stationary
-    // target looks like it is running away from the crosshair.
-    PruneCommitted(now_ms);
-    const float pixels_per_count = PixelsPerCount(observation);
-    float camera_dx_px = 0.0f;
-    float camera_dy_px = 0.0f;
-    if (tracker_.have && pixels_per_count > 0.0f &&
-        observation.capture_ms > tracker_.last_ms) {
-        float camera_dx = 0.0f;
-        float camera_dy = 0.0f;
-        for (const CommittedReport& report : committed_) {
-            if (report.due_ms > tracker_.last_ms &&
-                report.due_ms <= observation.capture_ms) {
-                camera_dx += static_cast<float>(report.dx);
-                camera_dy += static_cast<float>(report.dy);
-            }
+        // A loss discards the on-target state, so the next valid frame is a
+        // fresh acquisition. Hysteresis only applies while the target has been
+        // continuously visible; without this, a one-frame loss during the
+        // hand-over left engaged_=true with pursuing_=handover_=false and the
+        // assist never pulled again until the bind was released.
+        if (!pursuing_) {
+            pursuing_ = true;
+            handover_ = false;
+            fade_weight_ = 1.0f;
         }
-        camera_dx_px = camera_dx * pixels_per_count;
-        camera_dy_px = camera_dy * pixels_per_count;
-    }
-    tracker_.Update(observation.capture_ms, observation.error_x_px, observation.error_y_px,
-                    camera_dx_px, camera_dy_px);
-
-    const float latency = static_cast<float>(tuning_.latency_ms);
-    float predicted_x = observation.error_x_px + tracker_.vx * latency;
-    float predicted_y = observation.error_y_px + tracker_.vy * latency;
-
-    // ABCurves plans from its virtual position, which already contains the
-    // reports queued since this frame was captured. Subtract that future
-    // movement so the observation is not counted twice.
-    if (pixels_per_count > 0.0f) {
-        float committed_x = 0.0f;
-        float committed_y = 0.0f;
-        for (const CommittedReport& report : committed_) {
-            if (report.due_ms > observation.capture_ms) {
-                committed_x += static_cast<float>(report.dx);
-                committed_y += static_cast<float>(report.dy);
-            }
-        }
-        predicted_x -= committed_x * pixels_per_count;
-        predicted_y -= committed_y * pixels_per_count;
     }
 
-    const float limit = static_cast<float>((std::max)(observation.frame_w, observation.frame_h));
-    if (limit > 0.0f) {
-        predicted_x = ClampF(predicted_x, -limit, limit);
-        predicted_y = ClampF(predicted_y, -limit, limit);
-    }
-    last_error_x_ = predicted_x;
-    last_error_y_ = predicted_y;
+    last_error_x_ = observation.error_x_px;
+    last_error_y_ = observation.error_y_px;
 
     // Angular deadband with hysteresis. Entering the inner circle stops
-    // pursuit explicitly; leaving the outer circle resumes it.
+    // pursuit and starts the hand-over window; leaving the outer circle
+    // resumes it without resetting the planner or the Renderer.
+    const float px_per_count = PixelsPerCount(observation);
     const float deadband = tuning_.deadband_px;
     const float hysteresis = (std::max)(deadband, tuning_.hysteresis_px);
-    const float radius = std::sqrt(predicted_x * predicted_x + predicted_y * predicted_y);
-    if (deadband > 0.0f) {
-        if (!on_target_ && radius <= deadband) {
-            on_target_ = true;
-            SubmitLoss(observation);
-        } else if (on_target_ && radius >= hysteresis) {
-            on_target_ = false;
-        }
-    } else {
-        on_target_ = false;
+    const float radius = std::sqrt(observation.error_x_px * observation.error_x_px +
+                                   observation.error_y_px * observation.error_y_px);
+    last_radius_px_ = radius;
+    // Integer mouse reports cannot improve a residual when no whole-count
+    // correction can place the crosshair inside the deadband. This prevents a
+    // sub-count residue from trapping pursuit/handover forever while still
+    // allowing any correction that can actually reach the deadband.
+    const bool within_deadband = deadband > 0.0f && radius <= deadband;
+    bool unimprovable = false;
+    if (!within_deadband && deadband > 0.0f && px_per_count > 0.0f) {
+        const auto best_axis = [&](float err_px) {
+            const float counts = err_px / px_per_count;
+            const int rounded = static_cast<int>(std::lround(counts));
+            // Consider the nearest integer count and its neighbor in case
+            // rounding lands on the wrong side of the deadband boundary.
+            float best = std::fabs(err_px);
+            for (int d = -1; d <= 1; ++d) {
+                const float r = err_px - static_cast<float>(rounded + d) * px_per_count;
+                best = (std::min)(best, std::fabs(r));
+            }
+            return best;
+        };
+        const float best_x = best_axis(observation.error_x_px);
+        const float best_y = best_axis(observation.error_y_px);
+        const float best_radius = std::sqrt(best_x * best_x + best_y * best_y);
+        unimprovable = best_radius > deadband;
     }
-    if (on_target_) return;
+    const bool effectively_on_target = within_deadband || unimprovable;
+    // Corrections below the deadband are handled by the hand-over branch.
+    // When no deadband is configured, require at least one video pixel so
+    // sub-pixel residual noise does not churn corrections forever.
+    const float residual_floor = deadband > 0.0f ? deadband : 1.0f;
 
-    SubmitObservation(observation, predicted_x, predicted_y, now_ms);
+    // Convert the observed pixel error into the planner's common-count frame
+    // once; the same value is used for settle stability and for the target.
+    float error_common_x = 0.0f;
+    float error_common_y = 0.0f;
+    if (!PixelToCommon(observation, observation.error_x_px, observation.error_y_px,
+                       &error_common_x, &error_common_y)) {
+        status_ = "ABCurves: invalid pixel calibration";
+        return;
+    }
+
+    const std::int64_t settle_window_ms =
+        static_cast<std::int64_t>(tuning_.latency_ms) + kSettleWindowMarginMs;
+    if (now_ms - last_obs_ms_ > kResidualGapResetMs) residual_window_.clear();
+    last_obs_ms_ = now_ms;
+    residual_window_.push_back(ResidualSample{ now_ms, error_common_x, error_common_y });
+    const std::int64_t residual_cutoff_ms = now_ms - settle_window_ms;
+    // Keep one sample at or before the cutoff so the window really spans the
+    // full settle interval; drop older samples that no longer matter.
+    while (residual_window_.size() > 1 &&
+           residual_window_[1].ms <= residual_cutoff_ms) {
+        residual_window_.pop_front();
+    }
+    bool residual_stable =
+        now_ms - residual_window_.front().ms >= settle_window_ms;
+    if (residual_stable) {
+        float min_x = residual_window_.front().x;
+        float max_x = min_x;
+        float min_y = residual_window_.front().y;
+        float max_y = min_y;
+        for (const ResidualSample& sample : residual_window_) {
+            min_x = (std::min)(min_x, sample.x);
+            max_x = (std::max)(max_x, sample.x);
+            min_y = (std::min)(min_y, sample.y);
+            max_y = (std::max)(max_y, sample.y);
+        }
+        if (max_x - min_x > kResidualStableCounts ||
+            max_y - min_y > kResidualStableCounts)
+            residual_stable = false;
+    }
+
+    // Measure the planned displacement over the settle window in common
+    // counts. The planner's own hold micro-motion and the Renderer texture
+    // dither stay inside this band; a real flick is far above it.
+    const std::int64_t planner_us = session_.PlannerTimeUs();
+    float pos_x = 0.0f, pos_y = 0.0f, old_x = 0.0f, old_y = 0.0f;
+    session_.PositionAt(planner_us, &pos_x, &pos_y);
+    session_.PositionAt(planner_us - settle_window_ms * 1000, &old_x, &old_y);
+    const float dx_counts = pos_x - old_x;
+    const float dy_counts = pos_y - old_y;
+    const float motion_counts = std::sqrt(dx_counts * dx_counts + dy_counts * dy_counts);
+    const bool settled = now_ms - last_submit_ms_ >= settle_window_ms &&
+                         motion_counts <= kSettledMotionCounts && residual_stable;
+    const bool correction_armed = !have_submitted_target_ || settled;
+
+    if (on_target_) {
+        if (radius < hysteresis) {
+            // Inside the hysteresis band the committed plan is allowed to
+            // hold. Re-planning a small residual restarts ABCurves after every
+            // settle, because the native planner itself stops a few pixels
+            // short of the requested target. That turns a stationary target
+            // into a left/right or diagonal hunt. Only leaving the outer
+            // radius may resume pursuit.
+            return;
+        }
+        on_target_ = false;
+        handover_ = false;
+        pursuing_ = true;
+        fade_weight_ = 1.0f;
+        // A new pursuit after leaving the hysteresis band must observe its own
+        // settled residual before re-planning; in-band history must not arm a
+        // correction on the first frame of the excursion.
+        residual_window_.clear();
+        residual_window_.push_back(
+            ResidualSample{ now_ms, error_common_x, error_common_y });
+        status_ = "ABCurves: re-acquired · model " +
+                  std::to_string(tuning_.model_ms) + " ms";
+    } else if (effectively_on_target &&
+               (!have_submitted_target_ || settled)) {
+        on_target_ = true;
+        // The planner already carries a committed flick. Do not tell it the
+        // target vanished here: an extra braking plan would chatter against the
+        // next re-acquisition. Let the current plan reach its endpoint and
+        // hold; a real loss still submits unavailable below.
+        BeginHandover(now_ms);
+        return;
+    }
+
+    if (!pursuing_) return;
+
+    // Inside the effective deadband / quantization floor, keep observing
+    // settled state so the hand-over can arm once the planner and residual are
+    // truly still. Outside that band, do not submit a new target until the
+    // previous flick has settled.
+    if (effectively_on_target) return;
+    if (!correction_armed) return;
+
+    // At rest the planner's current position is the camera's real position, so
+    // the settled residual can be added to it directly. Using the planner's
+    // position at the frame's capture time instead mixes the planned-but-not-
+    // yet-executed displacement into the target when the real latency is
+    // larger than the setting, inflating every re-plan into a swing.
+    float anchor_x = 0.0f;
+    float anchor_y = 0.0f;
+    session_.PositionAt(session_.PlannerTimeUs(), &anchor_x, &anchor_y);
+
+    const float target_x = anchor_x + error_common_x;
+    const float target_y = anchor_y + error_common_y;
+
+    last_pixels_per_count_ = PixelsPerCount(observation);
+    pending_target_x_ = target_x;
+    pending_target_y_ = target_y;
+    pending_capture_ms_ = observation.capture_ms;
+    have_pending_target_ = true;
+
+    if (!have_submitted_target_ || radius > residual_floor)
+        SubmitPendingTarget(now_ms);
 }
 
 void AimAssist::Tick(std::int64_t now_ms, bool aim_held, const AimAssistTuning& tuning) {
@@ -289,55 +494,130 @@ void AimAssist::Tick(std::int64_t now_ms, bool aim_held, const AimAssistTuning& 
 
 void AimAssist::UpdateFade(std::int64_t now_ms) {
     if (!engaged_) return;
-    const float duration = static_cast<float>((std::max)(1, tuning_.humanize_ms));
-    const float u = static_cast<float>(now_ms - begin_ms_) / duration;
-    fade_weight_ = fade_.WeightAt(u);
-    if (u >= 1.0f) {
-        fade_weight_ = 0.0f;
-        if (assist_active_) {
-            assist_active_ = false;
-            status_ = "ABCurves: hand-over complete";
-        }
-    }
-}
-
-void AimAssist::SubmitObservation(const AimObservation& observation, float error_x_px,
-                                  float error_y_px, std::int64_t now_ms) {
-    (void)now_ms;
-    float common_x = 0.0f;
-    float common_y = 0.0f;
-    if (!PixelToCommon(observation, error_x_px, error_y_px, &common_x, &common_y)) {
-        status_ = "ABCurves: invalid pixel calibration";
+    if (pursuing_) {
+        fade_weight_ = 1.0f;
         return;
     }
-    const std::int64_t capture_us = SessionCaptureUs(observation.capture_ms);
-    const std::int64_t receipt_us = SessionReceiptUs(observation.receipt_ms);
-    if (session_.Submit(common_x, common_y, capture_us, receipt_us)) {
-        planner_has_target_ = true;
-    } else {
-        status_ = session_.Status();
+    if (!handover_) {
+        fade_weight_ = 0.0f;
+        return;
     }
+    const float duration = static_cast<float>((std::max)(10, tuning_.humanize_ms));
+    const float u = static_cast<float>(now_ms - handover_start_ms_) / duration;
+    fade_weight_ = fade_.WeightAt(u);
+    if (u >= 1.0f) fade_weight_ = 0.0f;
+}
+
+void AimAssist::SubmitPendingTarget(std::int64_t now_ms) {
+    if (!have_pending_target_) return;
+    const std::int64_t capture_us = SessionTimeUs(pending_capture_ms_);
+    // A deferred target is only handed to the planner when we submit it; using
+    // its old frame receipt would place it behind already committed output.
+    std::int64_t receipt_us = SessionTimeUs(now_ms);
+    // Pump advances the controller to the end of the committed 32 ms block,
+    // which can be a few ms ahead of the wall clock. ABCurves rejects or holds
+    // back receipts older than already committed output; place the submission
+    // at the next uncommitted planner time instead of behind its clock.
+    const std::int64_t committed_us = session_.PlannerTimeUs();
+    if (receipt_us < committed_us) receipt_us = committed_us;
+    if (receipt_us < capture_us) receipt_us = capture_us;
+
+    // Strength is a proportional target in the absolute frame. Anchor on the
+    // planner's current virtual position, because that is where the next
+    // committed plan starts. Scaling rendered reports instead would
+    // desynchronise the planner from the camera.
+    float anchor_x = 0.0f;
+    float anchor_y = 0.0f;
+    session_.PositionAt(session_.PlannerTimeUs(), &anchor_x, &anchor_y);
+    // The preset strength shapes the first flick of an acquisition. Once that
+    // flick has been committed, later corrections remove kCorrectionGain of
+    // the settled residual so every preset centers without the planner's own
+    // overshoot growing into a swing.
+    const float configured = static_cast<float>(tuning_.assist_pct) / 100.0f;
+    const float gain = have_submitted_target_ ? kCorrectionGain : configured;
+    float aim_x = anchor_x + gain * (pending_target_x_ - anchor_x);
+    float aim_y = anchor_y + gain * (pending_target_y_ - anchor_y);
+
+    // Snap the delta to whole native counts. ABCurves/common counts can express
+    // sub-count targets that the integer mouse-report renderer cannot realize;
+    // snapping makes the planned target match what the hardware can actually do
+    // and avoids zero-render correction loops on sub-count residuals.
+    const double native_rad = NativeRadiansPerCount(tuning_.sens);
+    if (native_rad > 0.0) {
+        const double common_per_native = native_rad / kCommonRadians;
+        const auto snap_axis = [&](float anchor, float aim) {
+            const double delta_common = static_cast<double>(aim - anchor);
+            const double delta_native = delta_common / common_per_native;
+            const double snapped = std::round(delta_native) * common_per_native;
+            return static_cast<float>(static_cast<double>(anchor) + snapped);
+        };
+        aim_x = snap_axis(anchor_x, aim_x);
+        aim_y = snap_axis(anchor_y, aim_y);
+    }
+
+    if (!session_.SubmitAbsolute(aim_x, aim_y, capture_us, receipt_us)) {
+        status_ = session_.Status();
+        return;
+    }
+    planner_has_target_ = true;
+    have_submitted_target_ = true;
+    submitted_target_x_ = pending_target_x_;
+    submitted_target_y_ = pending_target_y_;
+    last_submit_ms_ = now_ms;
+    last_target_x_ = aim_x;
+    last_target_y_ = aim_y;
+    NoteSessionSuccess();
 }
 
 void AimAssist::SubmitLoss(const AimObservation& observation) {
     if (!planner_has_target_) return;
-    const std::int64_t capture_us = SessionCaptureUs(observation.capture_ms);
-    const std::int64_t receipt_us = SessionReceiptUs(observation.receipt_ms);
+    const std::int64_t capture_us = SessionTimeUs(observation.capture_ms);
+    std::int64_t receipt_us = SessionTimeUs(observation.receipt_ms);
+    if (receipt_us < capture_us) receipt_us = capture_us;
     if (session_.SubmitUnavailable(capture_us, receipt_us)) {
         planner_has_target_ = false;
+        NoteSessionSuccess();
     } else {
         status_ = session_.Status();
     }
 }
 
+// A rejected frame is transient: the controller keeps running and the next
+// accepted frame recovers. Do not leave the old error text in the UI/log.
+void AimAssist::NoteSessionSuccess() {
+    if (status_.find("rejected") == std::string::npos &&
+        status_.find("failed") == std::string::npos &&
+        status_.find("exceeded") == std::string::npos &&
+        status_.find("partial") == std::string::npos &&
+        status_.find("without a controller") == std::string::npos)
+        return;
+    status_ = "ABCurves: engaged · model " + std::to_string(tuning_.model_ms) + " ms";
+}
+
 void AimAssist::Pump(std::int64_t now_ms, int pending_reports, const AimAssistTuning& tuning,
                      const AimPushFn& push) {
-    if (!engaged_ || !assist_active_ || !session_.Active()) return;
+    if (!engaged_) return;
+    pending_reports_ = pending_reports;
     tuning_ = Sanitize(tuning);
-    if (pending_reports > kLowWaterReports) return;
-    if (tuning_.assist_pct <= 0) return;
+    if (pursuing_ && tuning_.assist_pct <= 0) return;
 
-    PruneCommitted(now_ms);
+    // The hand-over window is a settle period: the planner has been told the
+    // target is unavailable and queued reports are allowed to finish. Release
+    // once the window has elapsed and the output queue is empty.
+    if (handover_) {
+        const bool expired = now_ms - handover_start_ms_ >= tuning_.humanize_ms;
+        if (expired && pending_reports == 0) {
+            handover_ = false;
+            fade_weight_ = 0.0f;
+            status_ = "ABCurves: on target";
+        }
+    }
+
+    // Generate just in time. The planner's numerical clock must not run ahead
+    // of real session time: a fresh observation's capture must still fall in
+    // the retained trajectory history.
+    if (session_.PlannerTimeUs() > SessionTimeUs(now_ms)) return;
+
     session_.SetRadiansPerNativeCount(NativeRadiansPerCount(tuning_.sens));
 
     const abc_sample* samples = nullptr;
@@ -349,72 +629,54 @@ void AimAssist::Pump(std::int64_t now_ms, int pending_reports, const AimAssistTu
     }
     if (!samples || count == 0) return;
 
-    const float duration = static_cast<float>((std::max)(1, tuning_.humanize_ms));
-    const float assist_gain = static_cast<float>(tuning_.assist_pct) / 100.0f;
+    const abc_report* reports = nullptr;
+    std::uint32_t report_count = 0;
+    if (!session_.RenderSegment(samples, count, metadata, &reports, &report_count)) {
+        status_ = session_.Status();
+        return;
+    }
+    if (!reports || report_count != count) {
+        status_ = "ABCurves: renderer/sample count mismatch";
+        return;
+    }
+    NoteSessionSuccess();
 
     for (std::uint32_t i = 0; i < count; ++i) {
         const abc_sample& sample = samples[i];
-        const std::int64_t sample_ms = begin_ms_ + sample.timestamp_us / 1000;
-        const float u = static_cast<float>(sample_ms - begin_ms_) / duration;
-        const float weight = fade_.WeightAt(u) * assist_gain;
-        if (weight <= 0.0005f) break;
-
-        int dx = 0;
-        int dy = 0;
-        if (!session_.RenderStep(static_cast<float>(sample.displacement.x),
-                                 static_cast<float>(sample.displacement.y), weight, &dx, &dy)) {
-            status_ = session_.Status();
-            break;
-        }
-
         // The Renderer and ABCurves use X right/Y up. MAKCU screen counts use
         // Y down, so the device report is the only place that flips the axis.
-        dy = -dy;
-        if (tuning_.max_step > 0) {
-            dx = ClampI(dx, -tuning_.max_step, tuning_.max_step);
-            dy = ClampI(dy, -tuning_.max_step, tuning_.max_step);
-        }
+        // The rendered trajectory is executed 1:1: no scaling or clamping.
+        int dx = reports[i].dx;
+        int dy = -reports[i].dy;
 
-        std::int64_t due_ms = sample_ms;
+        std::int64_t due_ms = begin_ms_ + sample.timestamp_us / 1000;
         if (due_ms < now_ms) due_ms = now_ms;
+
+        // While pursuing, keep every 1 ms slot so the Renderer texture keeps
+        // its timing. While waiting on target, only forward real movement;
+        // zero samples still advanced the planner/Renderer clocks above.
+        const bool moving = dx != 0 || dy != 0;
+        if (!pursuing_ && !moving) continue;
+
         if (push) push(due_ms, dx, dy);
-        if (dx != 0 || dy != 0) {
-            Commit(due_ms, dx, dy);
+        if (moving) {
             ++reports_;
+            last_motion_ms_ = now_ms;
         }
     }
-}
-
-void AimAssist::PruneCommitted(std::int64_t now_ms) {
-    while (!committed_.empty() && committed_.front().due_ms < now_ms - 1000) {
-        committed_.pop_front();
-    }
-}
-
-void AimAssist::Commit(std::int64_t due_ms, int dx, int dy) {
-    committed_.push_back(CommittedReport{ due_ms, dx, dy });
 }
 
 bool AimAssist::PixelToCommon(const AimObservation& observation, float error_x_px,
                               float error_y_px, float* common_x, float* common_y) const {
     if (!common_x || !common_y) return false;
-    if (observation.frame_w <= 0 || observation.frame_h <= 0 ||
-        observation.video_hfov_deg <= 0.0f) {
-        return false;
-    }
 
-    const double hfov = static_cast<double>(observation.video_hfov_deg) * kPi / 180.0;
-    const double tan_h = std::tan(hfov * 0.5);
-    const double vfov = 2.0 * std::atan(
-        (static_cast<double>(observation.frame_h) / static_cast<double>(observation.frame_w)) *
-        tan_h);
-    const double tan_v = std::tan(vfov * 0.5);
+    double scale_x = 0.0;
+    double scale_y = 0.0;
+    if (!PixelScale(observation, &scale_x, &scale_y)) return false;
 
     // Relative error from the image centre; Y is up in ABCurves coordinates.
-    const double x = (2.0 * static_cast<double>(error_x_px) /
-                      static_cast<double>(observation.frame_w)) * tan_h;
-    const double y = (2.0 * -static_cast<double>(error_y_px) /
-                      static_cast<double>(observation.frame_h)) * tan_v;
+    const double x = static_cast<double>(error_x_px) * scale_x;
+    const double y = -static_cast<double>(error_y_px) * scale_y;
 
     // Yaw-first camera decomposition. This is the calibration guide's
     // recommendation for diagonal targets; near the centre it reduces to the
@@ -428,70 +690,21 @@ bool AimAssist::PixelToCommon(const AimObservation& observation, float error_x_p
 }
 
 float AimAssist::PixelsPerCount(const AimObservation& observation) const {
-    if (observation.frame_w <= 0 || observation.video_hfov_deg <= 0.0f || tuning_.sens <= 0.0f)
-        return 0.0f;
-    const float degrees_per_pixel =
-        observation.video_hfov_deg / static_cast<float>(observation.frame_w);
-    const float counts_per_pixel =
-        degrees_per_pixel / (kDegreesPerCountAtSensOne * tuning_.sens);
-    if (!(counts_per_pixel > 1e-6f)) return 0.0f;
-    return 1.0f / counts_per_pixel;
+    if (tuning_.sens <= 0.0f) return 0.0f;
+    double scale_x = 0.0;
+    double scale_y = 0.0;
+    if (!PixelScale(observation, &scale_x, &scale_y)) return 0.0f;
+    const double degrees_per_pixel = std::atan(scale_x) * 180.0 / kPi;
+    const double counts_per_pixel =
+        degrees_per_pixel / (static_cast<double>(kDegreesPerCountAtSensOne) *
+                             static_cast<double>(tuning_.sens));
+    if (!(counts_per_pixel > 1e-9)) return 0.0f;
+    return static_cast<float>(1.0 / counts_per_pixel);
 }
 
-std::int64_t AimAssist::SessionCaptureUs(std::int64_t capture_ms) const {
-    if (capture_ms <= begin_ms_) return 0;
-    return (capture_ms - begin_ms_) * 1000;
-}
-
-std::int64_t AimAssist::SessionReceiptUs(std::int64_t receipt_ms) const {
-    if (receipt_ms <= begin_ms_) return 0;
-    return (receipt_ms - begin_ms_) * 1000;
-}
-
-std::uint64_t AimAssist::NextSeed(std::int64_t now_ms) {
-    ++engagement_counter_;
-    std::uint64_t x = static_cast<std::uint64_t>(now_ms) * 0x9E3779B97F4A7C15ull;
-    x ^= engagement_counter_ * 0xBF58476D1CE4E5B9ull;
-    x ^= x >> 30;
-    x *= 0xBF58476D1CE4E5B9ull;
-    x ^= x >> 27;
-    x *= 0x94D049BB133111EBull;
-    x ^= x >> 31;
-    return x;
-}
-
-void AimAssist::TargetTracker::Reset() {
-    vx = 0.0f;
-    vy = 0.0f;
-    last_ms = 0;
-    last_x = 0.0f;
-    last_y = 0.0f;
-    have = false;
-}
-
-void AimAssist::TargetTracker::Update(std::int64_t capture_ms, float x_px, float y_px,
-                                      float camera_dx_px, float camera_dy_px) {
-    if (have && capture_ms > last_ms) {
-        const float dt = static_cast<float>(capture_ms - last_ms);
-        if (dt <= 100.0f) {
-            const float world_x = x_px + camera_dx_px;
-            const float world_y = y_px + camera_dy_px;
-            const float nvx = ClampF((world_x - last_x) / dt, -3.0f, 3.0f);
-            const float nvy = ClampF((world_y - last_y) / dt, -3.0f, 3.0f);
-            vx = 0.70f * vx + 0.30f * nvx;
-            vy = 0.70f * vy + 0.30f * nvy;
-        } else {
-            vx = 0.0f;
-            vy = 0.0f;
-        }
-    } else if (!have) {
-        vx = 0.0f;
-        vy = 0.0f;
-    }
-    last_ms = capture_ms;
-    last_x = x_px;
-    last_y = y_px;
-    have = true;
+std::int64_t AimAssist::SessionTimeUs(std::int64_t ms) const {
+    if (ms <= begin_ms_) return 0;
+    return (ms - begin_ms_) * 1000;
 }
 
 } // namespace cb

@@ -8,9 +8,9 @@
 
 namespace cb {
 
-// Consumes scheduled integer reports at a 1 kHz cadence. The planner runs on the
-// engine thread; this thread owns only the output clock, so a slow detection
-// frame cannot collapse a 16-32 ms segment into one jump.
+// Consumes scheduled integer reports. Normally this is a 1 kHz output clock;
+// if the device cannot sustain that rate, every report that became due is
+// merged into one command so the queue cannot fall permanently behind.
 class AimStream {
 public:
     using Sender = std::function<bool(int dx, int dy)>;
@@ -29,8 +29,19 @@ public:
     void Clear();
 
     int Pending() const;
+    // Number of nonzero planner reports actually written. A coalesced command
+    // carries more than one report but still counts every one.
     std::uint64_t Sent() const { return sent_.load(); }
     std::uint64_t Dropped() const { return dropped_.load(); }
+    std::uint64_t Commands() const { return commands_.load(); }
+    std::uint64_t Failed() const { return failed_.load(); }
+    // Cumulative counts actually written to the device. The Monitor trail uses
+    // them to reconstruct the camera path without touching the send thread.
+    // The totals are signed, so a monotonic generation identifies a restart;
+    // the totals alone cannot distinguish a wrap from genuine left/up motion.
+    std::int64_t SentDx() const { return sent_dx_.load(); }
+    std::int64_t SentDy() const { return sent_dy_.load(); }
+    std::uint64_t Generation() const { return generation_.load(); }
 
 private:
     struct Report {
@@ -49,6 +60,11 @@ private:
     bool timer_active_ = false;
     std::atomic<std::uint64_t> sent_{ 0 };
     std::atomic<std::uint64_t> dropped_{ 0 };
+    std::atomic<std::uint64_t> commands_{ 0 };
+    std::atomic<std::uint64_t> failed_{ 0 };
+    std::atomic<std::int64_t> sent_dx_{ 0 };
+    std::atomic<std::int64_t> sent_dy_{ 0 };
+    std::atomic<std::uint64_t> generation_{ 0 };
 };
 
 } // namespace cb

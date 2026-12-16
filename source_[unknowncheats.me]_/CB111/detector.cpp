@@ -12,8 +12,16 @@ struct ComponentStats {
     double sum_y = 0.0;
     int count = 0;
     float min_dist2 = std::numeric_limits<float>::max();
+    int min_x = std::numeric_limits<int>::max();
+    int max_x = std::numeric_limits<int>::min();
     int min_y = std::numeric_limits<int>::max();
     int max_y = std::numeric_limits<int>::min();
+    // Topmost fragment of a clustered silhouette: its centroid is the head x
+    // used for assisted aim, so a detached arm/torso does not drag the aim
+    // sideways.
+    int head_min_y = std::numeric_limits<int>::max();
+    double head_sum_x = 0.0;
+    int head_count = 0;
 };
 
 // Scratch buffers reused across calls: detection runs once per frame, and
@@ -24,6 +32,8 @@ thread_local std::vector<uint8_t> g_dilate_scratch;
 thread_local std::vector<int> g_labels;
 thread_local std::vector<int> g_stack;
 thread_local std::vector<ComponentStats> g_stats;
+thread_local std::vector<int> g_parent;
+thread_local std::vector<ComponentStats> g_cluster;
 
 } // namespace
 
@@ -41,7 +51,7 @@ RectI FovRect(int frame_w, int frame_h, int fov_w, int fov_h, int off_x, int off
 }
 
 Detection Detect(const Frame& frame, const RectI& roi, const cb::HsvRange* ranges, int range_count,
-                 int min_pixels, bool circular, int gap_px) {
+                 int min_pixels, bool circular, int gap_px, bool aim_head) {
     Detection out;
     if (frame.width <= 0 || frame.height <= 0 || frame.stride <= 0 || frame.bgra.empty()) return out;
     if (!ranges || range_count <= 0) return out;
@@ -186,26 +196,136 @@ Detection Detect(const Frame& frame, const RectI& roi, const cb::HsvRange* range
             s.sum_y += static_cast<double>(y0 + yy);
             ++s.count;
             if (dist2 < s.min_dist2) s.min_dist2 = dist2;
+            if (x0 + xx < s.min_x) s.min_x = x0 + xx;
+            if (x0 + xx > s.max_x) s.max_x = x0 + xx;
             if (y0 + yy < s.min_y) s.min_y = y0 + yy;
             if (y0 + yy > s.max_y) s.max_y = y0 + yy;
         }
     }
 
-    int best_label = 0;
-    float best_dist2 = std::numeric_limits<float>::max();
+    // Trigger detection and every legacy caller keep the original nearest
+    // component choice. Assisted aim asks for head priority: fragments of one
+    // silhouette are clustered so the top of the cluster is the head, and tiny
+    // detached fragments (an arm peeking around cover) cannot beat a real
+    // silhouette just because they are closer to the crosshair.
+    if (!aim_head) {
+        int best_label = 0;
+        float best_dist2 = std::numeric_limits<float>::max();
+        for (int label = 1; label <= label_count; ++label) {
+            const ComponentStats& s = g_stats[static_cast<size_t>(label)];
+            if (s.count < min_pixels) continue;
+            if (s.min_dist2 < best_dist2) {
+                best_dist2 = s.min_dist2;
+                best_label = label;
+            }
+        }
+        if (best_label == 0) return out;
+
+        const ComponentStats& best = g_stats[static_cast<size_t>(best_label)];
+        out.found = true;
+        out.cx = static_cast<float>(best.sum_x / best.count);
+        out.cy = static_cast<float>(best.sum_y / best.count);
+        out.pixels = best.count;
+        out.top_y = best.min_y;
+        out.bottom_y = best.max_y;
+        return out;
+    }
+
+    // Fragments left apart by the gap bridge can still belong to one actor:
+    // a head outline split from the torso by a wider neck gap, or an arm/shoulder
+    // strip a few pixels to the side. Union bboxes whose empty gap is small on
+    // both axes. Components of two different enemies are horizontally much
+    // farther apart and stay separate.
+    constexpr int kClusterGapX = 10;
+    constexpr int kClusterGapY = 12;
+    g_parent.assign(static_cast<size_t>(label_count) + 1, -1);
     for (int label = 1; label <= label_count; ++label) {
-        const ComponentStats& s = g_stats[static_cast<size_t>(label)];
-        if (s.count < min_pixels) continue;
-        if (s.min_dist2 < best_dist2) {
-            best_dist2 = s.min_dist2;
-            best_label = label;
+        if (g_stats[static_cast<size_t>(label)].count >= min_pixels)
+            g_parent[static_cast<size_t>(label)] = label;
+    }
+    auto find_root = [&](int label) {
+        int root = label;
+        while (g_parent[static_cast<size_t>(root)] != root)
+            root = g_parent[static_cast<size_t>(root)];
+        while (label != root) {
+            const int next = g_parent[static_cast<size_t>(label)];
+            g_parent[static_cast<size_t>(label)] = root;
+            label = next;
+        }
+        return root;
+    };
+    for (int a = 1; a <= label_count; ++a) {
+        if (g_parent[static_cast<size_t>(a)] < 0) continue;
+        const ComponentStats& sa = g_stats[static_cast<size_t>(a)];
+        for (int b = a + 1; b <= label_count; ++b) {
+            if (g_parent[static_cast<size_t>(b)] < 0) continue;
+            const ComponentStats& sb = g_stats[static_cast<size_t>(b)];
+            const int gap_x = (std::max)(0, (std::max)(sa.min_x, sb.min_x) -
+                                               (std::min)(sa.max_x, sb.max_x) - 1);
+            if (gap_x > kClusterGapX) continue;
+            const int gap_y = (std::max)(0, (std::max)(sa.min_y, sb.min_y) -
+                                               (std::min)(sa.max_y, sb.max_y) - 1);
+            if (gap_y > kClusterGapY) continue;
+            const int ra = find_root(a);
+            const int rb = find_root(b);
+            if (ra != rb) g_parent[static_cast<size_t>(ra)] = rb;
         }
     }
-    if (best_label == 0) return out;
 
-    const ComponentStats& best = g_stats[static_cast<size_t>(best_label)];
+    g_cluster.assign(static_cast<size_t>(label_count) + 1, ComponentStats{});
+    for (int label = 1; label <= label_count; ++label) {
+        if (g_parent[static_cast<size_t>(label)] < 0) continue;
+        const ComponentStats& s = g_stats[static_cast<size_t>(label)];
+        ComponentStats& c = g_cluster[static_cast<size_t>(find_root(label))];
+        c.sum_x += s.sum_x;
+        c.sum_y += s.sum_y;
+        c.count += s.count;
+        if (s.min_dist2 < c.min_dist2) c.min_dist2 = s.min_dist2;
+        c.min_x = (std::min)(c.min_x, s.min_x);
+        c.max_x = (std::max)(c.max_x, s.max_x);
+        c.min_y = (std::min)(c.min_y, s.min_y);
+        c.max_y = (std::max)(c.max_y, s.max_y);
+        if (s.min_y < c.head_min_y) {
+            c.head_min_y = s.min_y;
+            c.head_sum_x = s.sum_x;
+            c.head_count = s.count;
+        } else if (s.min_y == c.head_min_y) {
+            c.head_sum_x += s.sum_x;
+            c.head_count += s.count;
+        }
+    }
+
+    int largest_count = 0;
+    for (int label = 1; label <= label_count; ++label) {
+        if (g_parent[static_cast<size_t>(label)] != label) continue;
+        const ComponentStats& c = g_cluster[static_cast<size_t>(label)];
+        if (c.count > largest_count) largest_count = c.count;
+    }
+    if (largest_count <= 0) return out;
+
+    int best_cluster = 0;
+    float best_dist2 = std::numeric_limits<float>::max();
+    for (int label = 1; label <= label_count; ++label) {
+        if (g_parent[static_cast<size_t>(label)] != label) continue;
+        const ComponentStats& c = g_cluster[static_cast<size_t>(label)];
+        if (c.count < min_pixels) continue;
+        // A detached arm/weapon sliver can sit exactly under the crosshair
+        // while a real silhouette is nearby in the FOV. Require at least a
+        // quarter of the largest silhouette's pixels before it may win.
+        if (static_cast<long long>(c.count) * 4 < static_cast<long long>(largest_count))
+            continue;
+        if (c.min_dist2 < best_dist2) {
+            best_dist2 = c.min_dist2;
+            best_cluster = label;
+        }
+    }
+    if (best_cluster == 0) return out;
+
+    const ComponentStats& best = g_cluster[static_cast<size_t>(best_cluster)];
     out.found = true;
-    out.cx = static_cast<float>(best.sum_x / best.count);
+    out.cx = static_cast<float>(
+        best.head_count > 0 ? best.head_sum_x / best.head_count
+                            : best.sum_x / best.count);
     out.cy = static_cast<float>(best.sum_y / best.count);
     out.pixels = best.count;
     out.top_y = best.min_y;

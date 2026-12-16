@@ -17,6 +17,16 @@ double ClampGain(double gain) {
     return gain;
 }
 
+// The planner retains several hundred milliseconds of history. Two seconds
+// covers the UI's 300 ms latency plus scheduling jitter and keeps the lookup
+// cheap (about 2k points per engagement).
+constexpr std::int64_t kTrajectoryRetentionUs = 2000000;
+
+// Prewarm plans the first ~128 ms before the live clock starts. That covers the
+// model's initial reaction delay, so the first engagement executes only native
+// inference that has already run once.
+constexpr int kPrewarmSegments = 8;
+
 } // namespace
 
 AbcurvesSession::~AbcurvesSession() {
@@ -36,22 +46,12 @@ bool AbcurvesSession::Init(AbcurvesLib* lib, const char* profile_path, int model
     LoadProfile(profile_path);
     if (!EnsureModel(model_ms, error)) return false;
 
-    // Prepared 160 x 1 ms displacement prefix. Zero net movement, tiny
-    // amplitude: enough to leave the model's idle HOLDING state at engagement
-    // start without pushing the first sample in a preferred direction.
-    constexpr double kPi = 3.14159265358979323846;
-    for (int i = 0; i < static_cast<int>(prefix_.size()); ++i) {
-        const double angle = 2.0 * kPi * static_cast<double>(i) /
-                             static_cast<double>(prefix_.size());
-        prefix_[static_cast<size_t>(i)] =
-            abc_vec2{ 0.05 * std::cos(angle), 0.05 * std::sin(angle) };
-    }
-
     if (!CreateRenderer(error)) {
         Shutdown();
         return false;
     }
 
+    Prewarm();
     status_ = "ABCurves: ready · " + profile_status_;
     if (error) error->clear();
     return true;
@@ -60,6 +60,7 @@ bool AbcurvesSession::Init(AbcurvesLib* lib, const char* profile_path, int model
 void AbcurvesSession::Shutdown() {
     DestroyAll();
     lib_ = nullptr;
+    prewarmed_ = false;
     status_ = "ABCurves: idle";
     profile_status_ = "profile: none";
     profile_embedded_ = true;
@@ -105,12 +106,16 @@ bool AbcurvesSession::EnsureModel(int model_ms, std::string* error) {
     }
 
     model_ms_ = model_ms;
+    // A new model has fresh inference workspaces. Warm them now, while no live
+    // stream depends on the numerical clock.
+    if (renderer_) Prewarm();
     status_ = "ABCurves: model " + std::to_string(model_ms_) + " ms ready";
     if (error) error->clear();
     return true;
 }
 
-bool AbcurvesSession::Begin(std::uint64_t seed, std::string* error) {
+bool AbcurvesSession::Begin(std::uint64_t seed, std::string* error,
+                            std::int64_t max_age_us) {
     if (!Ready()) {
         status_ = "ABCurves: cannot begin without model and renderer";
         if (error) *error = status_;
@@ -129,8 +134,10 @@ bool AbcurvesSession::Begin(std::uint64_t seed, std::string* error) {
     }
     planner_options.seed = seed;
     planner_options.initial_position = abc_vec2{ 0.0, 0.0 };
-    planner_options.history = prefix_.data();
-    planner_options.history_count = prefix_.size();
+    // Upstream default: no external initialization prefix. The planner starts
+    // from rest and derives its own history from the observations.
+    planner_options.history = nullptr;
+    planner_options.history_count = 0;
 
     status = lib_->api().planner_create(model_, &planner_options, &planner_);
     if (status != ABC_OK) {
@@ -149,7 +156,15 @@ bool AbcurvesSession::Begin(std::uint64_t seed, std::string* error) {
         if (error) *error = status_;
         return false;
     }
-    segment_options.ordering = ABC_ORDER_LATEST;
+    // Receipts are the only truthful clock: the OBS transport carries no
+    // capture timestamp, so capture is estimated from receipt minus latency and
+    // can step backward when the operator moves that slider. Relative
+    // observations are resolved at the receipt-time virtual position; the
+    // absolute path in AimAssist uses capture only to look up planner history.
+    segment_options.ordering = ABC_ORDER_CALLER;
+    if (max_age_us < -1) max_age_us = -1;
+    if (max_age_us > 2000000) max_age_us = 2000000;
+    segment_options.max_age_us = max_age_us;
 
     status = lib_->api().segment_create(planner_, &segment_options, &controller_);
     if (status != ABC_OK) {
@@ -159,6 +174,13 @@ bool AbcurvesSession::Begin(std::uint64_t seed, std::string* error) {
         return false;
     }
 
+    std::uint64_t required = 0;
+    if (lib_->api().segment_required_capacity(controller_, &required) == ABC_OK) {
+        if (required > samples_.size()) samples_.resize(static_cast<std::size_t>(required));
+    }
+    if (samples_.size() < 64) samples_.resize(64);
+    reports_.resize(samples_.size());
+
     status = lib_->api().renderer_reset(renderer_, seed);
     if (status != ABC_OK) {
         SetError("renderer reset failed", status);
@@ -167,10 +189,9 @@ bool AbcurvesSession::Begin(std::uint64_t seed, std::string* error) {
         return false;
     }
 
-    manual_res_x_ = 0.0f;
-    manual_res_y_ = 0.0f;
     virtual_us_ = 0;
-    last_observation_us_ = -1000;
+    last_capture_us_ = -1;
+    trajectory_.clear();
     status_ = "ABCurves: engaged";
     if (error) error->clear();
     return true;
@@ -183,20 +204,49 @@ void AbcurvesSession::End() {
 
 bool AbcurvesSession::Submit(float common_x, float common_y, std::int64_t capture_us,
                              std::int64_t receipt_us) {
-    (void)capture_us;
-    (void)receipt_us;
+    return SubmitObservation(ABC_TARGET_RELATIVE, true, common_x, common_y, capture_us,
+                             receipt_us);
+}
+
+bool AbcurvesSession::SubmitAbsolute(float common_x, float common_y,
+                                     std::int64_t capture_us, std::int64_t receipt_us) {
+    return SubmitObservation(ABC_TARGET_ABSOLUTE, true, common_x, common_y, capture_us,
+                             receipt_us);
+}
+
+bool AbcurvesSession::SubmitUnavailable(std::int64_t capture_us, std::int64_t receipt_us) {
+    return SubmitObservation(ABC_TARGET_RELATIVE, false, 0.0f, 0.0f, capture_us,
+                             receipt_us);
+}
+
+bool AbcurvesSession::SubmitObservation(std::uint32_t kind, bool available, float common_x,
+                                        float common_y, std::int64_t capture_us,
+                                        std::int64_t receipt_us) {
     if (!controller_) {
         status_ = "ABCurves: observation without a controller";
         return false;
     }
+    if (capture_us < 0) capture_us = 0;
+    // At engagement start the estimated capture is still before session zero,
+    // so several consecutive frames collapse to timestamp 0. The controller
+    // treats equal capture fingerprints as duplicates and the UI then reports
+    // rejections even though the session is healthy. The planner has no
+    // position history before zero, so ordering those frames on the boundary
+    // is equivalent and keeps every observation distinct. Genuinely older
+    // timestamps are left alone: the controller must still reject stale or
+    // out-of-order input instead of silently re-dating it.
+    if (capture_us == 0 && last_capture_us_ >= 0)
+        capture_us = last_capture_us_ + 1;
+    else if (capture_us == last_capture_us_)
+        capture_us = last_capture_us_ + 1;
+    if (receipt_us < capture_us) receipt_us = capture_us;
 
-    const std::int64_t planner_us = ObservationTimeUs();
     abc_target_observation observation{};
     observation.struct_size = sizeof(observation);
-    observation.kind = ABC_TARGET_RELATIVE;
-    observation.availability = ABC_TARGET_AVAILABLE;
-    observation.capture_time_us = planner_us;
-    observation.receipt_time_us = planner_us;
+    observation.kind = kind;
+    observation.availability = available ? ABC_TARGET_AVAILABLE : ABC_TARGET_UNAVAILABLE;
+    observation.capture_time_us = capture_us;
+    observation.receipt_time_us = receipt_us;
     observation.value = abc_vec2{ common_x, common_y };
 
     const abc_status status =
@@ -205,31 +255,38 @@ bool AbcurvesSession::Submit(float common_x, float common_y, std::int64_t captur
         SetError("observation rejected", status);
         return false;
     }
+    last_capture_us_ = capture_us;
+    ClearTransientStatus();
     return true;
 }
 
-bool AbcurvesSession::SubmitUnavailable(std::int64_t capture_us, std::int64_t receipt_us) {
-    (void)capture_us;
-    (void)receipt_us;
-    if (!controller_) return false;
+void AbcurvesSession::ClearTransientStatus() {
+    if (status_.find("rejected") != std::string::npos ||
+        status_.find("failed") != std::string::npos ||
+        status_.find("exceeded") != std::string::npos ||
+        status_.find("partial") != std::string::npos)
+        status_ = "ABCurves: engaged";
+}
 
-    const std::int64_t planner_us = ObservationTimeUs();
-    abc_target_observation observation{};
-    observation.struct_size = sizeof(observation);
-    observation.kind = ABC_TARGET_RELATIVE;
-    observation.availability = ABC_TARGET_UNAVAILABLE;
-    observation.capture_time_us = planner_us;
-    observation.receipt_time_us = planner_us;
-    observation.value = abc_vec2{ 0.0, 0.0 };
+AbcurvesSession::Diagnostics AbcurvesSession::GetDiagnostics() const {
+    Diagnostics out;
+    if (!controller_ || !lib_ || !lib_->Ready()) return out;
 
-    const abc_status status =
-        lib_->api().segment_submit_observation(controller_, &observation);
-    if (status != ABC_OK) {
-        // A duplicate loss event is harmless; keep the status for diagnostics.
-        SetError("target-loss observation rejected", status);
-        return false;
-    }
-    return true;
+    abc_segment_diagnostics raw{};
+    raw.struct_size = sizeof(raw);
+    const abc_status status = lib_->api().segment_get_diagnostics(controller_, &raw);
+    if (status != ABC_OK) return out;
+
+    out.valid = true;
+    out.pending = raw.pending_observations;
+    out.last_rejection = raw.last_rejection;
+    out.accepted = raw.accepted_observations;
+    out.rejected = raw.rejected_observations;
+    out.stale = raw.stale_observations;
+    out.out_of_order = raw.out_of_order_observations;
+    out.duplicates = raw.duplicate_observations;
+    out.last_age_us = raw.last_observation_age_us;
+    return out;
 }
 
 bool AbcurvesSession::NextSegment(const abc_sample** samples, std::uint32_t* count,
@@ -237,6 +294,7 @@ bool AbcurvesSession::NextSegment(const abc_sample** samples, std::uint32_t* cou
     if (samples) *samples = nullptr;
     if (count) *count = 0;
     if (!controller_ || !metadata) return false;
+    if (samples_.size() < 64) samples_.resize(64);
 
     metadata->struct_size = sizeof(*metadata);
     std::uint64_t written = 0;
@@ -253,59 +311,83 @@ bool AbcurvesSession::NextSegment(const abc_sample** samples, std::uint32_t* cou
     }
     if (metadata->end_timestamp_us > virtual_us_)
         virtual_us_ = metadata->end_timestamp_us;
+
+    AppendTrajectory(samples_.data(), static_cast<std::uint32_t>(written));
     if (samples) *samples = samples_.data();
     if (count) *count = static_cast<std::uint32_t>(written);
     return true;
 }
 
-std::int64_t AbcurvesSession::ObservationTimeUs() {
-    // The controller only accepts observations at or after the start of the
-    // segment it is about to produce. Its virtual clock can lead the wall
-    // clock by up to one committed segment, so wall capture times would be
-    // rejected. Every fresh frame is therefore treated as current; target
-    // motion over the real capture-to-execution delay is handled in pixels.
-    std::int64_t now_us = virtual_us_;
-    if (now_us < last_observation_us_ + 1000)
-        now_us = last_observation_us_ + 1000;
-    last_observation_us_ = now_us;
-    return now_us;
+void AbcurvesSession::AppendTrajectory(const abc_sample* samples, std::uint32_t count) {
+    if (!samples) return;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        TrajectoryPoint point;
+        point.timestamp_us = samples[i].timestamp_us;
+        point.x = static_cast<float>(samples[i].position.x);
+        point.y = static_cast<float>(samples[i].position.y);
+        trajectory_.push_back(point);
+    }
+    PruneTrajectory();
 }
 
-bool AbcurvesSession::RenderStep(float common_dx, float common_dy, float weight, int* dx,
-                                 int* dy) {
-    if (dx) *dx = 0;
-    if (dy) *dy = 0;
-    if (!std::isfinite(common_dx) || !std::isfinite(common_dy)) return false;
-    if (!(weight > 0.0f)) return true;
+void AbcurvesSession::PruneTrajectory() {
+    const std::int64_t cutoff = virtual_us_ - kTrajectoryRetentionUs;
+    while (!trajectory_.empty() && trajectory_.front().timestamp_us < cutoff)
+        trajectory_.pop_front();
+}
 
-    const double gain = ClampGain(radians_per_native_count_);
-    const double scale = ABC_COMMON_RADIANS_PER_COUNT / gain;
-    const double native_x = static_cast<double>(common_dx) * scale * weight;
-    const double native_y = static_cast<double>(common_dy) * scale * weight;
-
-    if (renderer_) {
-        abc_report report{};
-        const abc_status status =
-            lib_->api().renderer_step(renderer_, abc_vec2{ native_x, native_y }, &report);
-        if (status == ABC_OK) {
-            if (dx) *dx = report.dx;
-            if (dy) *dy = report.dy;
-            return true;
-        }
-        SetError("renderer step failed", status);
+bool AbcurvesSession::PositionAt(std::int64_t timestamp_us, float* x, float* y) const {
+    if (!x || !y) return false;
+    if (trajectory_.empty()) {
+        // The planner's initial position is the configured origin.
+        *x = 0.0f;
+        *y = 0.0f;
+        return true;
     }
+    if (timestamp_us < trajectory_.front().timestamp_us) {
+        *x = 0.0f;
+        *y = 0.0f;
+        return true;
+    }
+    auto it = std::upper_bound(
+        trajectory_.begin(), trajectory_.end(), timestamp_us,
+        [](std::int64_t time, const TrajectoryPoint& point) {
+            return time < point.timestamp_us;
+        });
+    if (it == trajectory_.begin()) {
+        *x = it->x;
+        *y = it->y;
+        return true;
+    }
+    --it;
+    *x = it->x;
+    *y = it->y;
+    return true;
+}
 
-    // Deterministic fallback: preserve fractional counts and emit native X/Y.
-    const double ax = native_x + manual_res_x_;
-    const double ay = native_y + manual_res_y_;
-    int ix = static_cast<int>(std::lround(ax));
-    int iy = static_cast<int>(std::lround(ay));
-    manual_res_x_ = static_cast<float>(ax - static_cast<double>(ix));
-    manual_res_y_ = static_cast<float>(ay - static_cast<double>(iy));
-    ix = (std::max)(-32768, (std::min)(32767, ix));
-    iy = (std::max)(-32768, (std::min)(32767, iy));
-    if (dx) *dx = ix;
-    if (dy) *dy = iy;
+bool AbcurvesSession::RenderSegment(const abc_sample* samples, std::uint32_t count,
+                                    const abc_segment_metadata& metadata,
+                                    const abc_report** reports,
+                                    std::uint32_t* report_count) {
+    if (reports) *reports = nullptr;
+    if (report_count) *report_count = 0;
+    if (!renderer_ || !samples || count == 0) return false;
+
+    reports_.resize(count);
+    std::uint64_t written = 0;
+    const abc_status status = lib_->api().segment_render(
+        renderer_, samples, count, &metadata, ClampGain(radians_per_native_count_),
+        reports_.data(), reports_.size(), &written);
+    if (status != ABC_OK) {
+        SetError("segment render failed", status);
+        return false;
+    }
+    if (written != count) {
+        status_ = "ABCurves: renderer returned a partial segment";
+        return false;
+    }
+    if (reports) *reports = reports_.data();
+    if (report_count) *report_count = count;
     return true;
 }
 
@@ -383,6 +465,80 @@ bool AbcurvesSession::CreateRenderer(std::string* error) {
     return true;
 }
 
+bool AbcurvesSession::Prewarm() {
+    prewarmed_ = false;
+    if (!lib_ || !lib_->Ready() || !model_ || !renderer_) return false;
+
+    abc_planner_handle planner = 0;
+    abc_segment_handle controller = 0;
+    abc_planner_options planner_options{};
+    planner_options.struct_size = sizeof(planner_options);
+    if (lib_->api().planner_options_init(&planner_options, sizeof(planner_options)) !=
+        ABC_OK)
+        return false;
+    planner_options.seed = 7;
+    planner_options.initial_position = abc_vec2{ 0.0, 0.0 };
+    planner_options.history = nullptr;
+    planner_options.history_count = 0;
+    if (lib_->api().planner_create(model_, &planner_options, &planner) != ABC_OK)
+        return false;
+
+    abc_segment_options segment_options{};
+    segment_options.struct_size = sizeof(segment_options);
+    if (lib_->api().segment_options_init(&segment_options, sizeof(segment_options)) !=
+        ABC_OK) {
+        lib_->api().planner_destroy(planner);
+        return false;
+    }
+    segment_options.ordering = ABC_ORDER_CALLER;
+    segment_options.max_age_us = 350000;
+    if (lib_->api().segment_create(planner, &segment_options, &controller) != ABC_OK) {
+        lib_->api().planner_destroy(planner);
+        return false;
+    }
+
+    bool ok = lib_->api().renderer_reset(renderer_, 7) == ABC_OK;
+    if (ok) {
+        abc_target_observation observation{};
+        observation.struct_size = sizeof(observation);
+        observation.kind = ABC_TARGET_ABSOLUTE;
+        observation.availability = ABC_TARGET_AVAILABLE;
+        observation.capture_time_us = 0;
+        observation.receipt_time_us = 0;
+        observation.value = abc_vec2{ 16.0, 0.0 };
+        lib_->api().segment_submit_observation(controller, &observation);
+    }
+
+    std::vector<abc_sample> samples(64);
+    std::vector<abc_report> reports(64);
+    for (int segment = 0; ok && segment < kPrewarmSegments; ++segment) {
+        abc_segment_metadata metadata{};
+        metadata.struct_size = sizeof(metadata);
+        std::uint64_t written = 0;
+        if (lib_->api().segment_next(controller, samples.data(), samples.size(), &written,
+                                     &metadata) != ABC_OK ||
+            written == 0 || written > samples.size()) {
+            ok = false;
+            break;
+        }
+        if (reports.size() < samples.size()) reports.resize(samples.size());
+        std::uint64_t rendered = 0;
+        if (lib_->api().segment_render(renderer_, samples.data(), written, &metadata,
+                                       ClampGain(radians_per_native_count_),
+                                       reports.data(), reports.size(), &rendered) != ABC_OK ||
+            rendered != written) {
+            ok = false;
+        }
+    }
+
+    lib_->api().segment_destroy(controller);
+    lib_->api().planner_destroy(planner);
+    // Leave the Renderer at a clean stream boundary; Begin() resets it again.
+    if (lib_->api().renderer_reset(renderer_, 7) != ABC_OK) ok = false;
+    prewarmed_ = ok;
+    return ok;
+}
+
 void AbcurvesSession::DestroySession() {
     if (controller_ && lib_ && lib_->Ready()) {
         lib_->api().segment_destroy(controller_);
@@ -392,10 +548,9 @@ void AbcurvesSession::DestroySession() {
         lib_->api().planner_destroy(planner_);
     }
     planner_ = 0;
-    manual_res_x_ = 0.0f;
-    manual_res_y_ = 0.0f;
     virtual_us_ = 0;
-    last_observation_us_ = -1000;
+    last_capture_us_ = -1;
+    trajectory_.clear();
 }
 
 void AbcurvesSession::DestroyAll() {

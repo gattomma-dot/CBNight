@@ -14,7 +14,21 @@ std::int64_t NowMs() {
         .count();
 }
 
-constexpr std::int64_t kMaxLatenessMs = 30;
+constexpr int kMaxCommandDelta = 32767;
+
+int TakeCommandDelta(std::int64_t* value) {
+    if (*value > kMaxCommandDelta) {
+        *value -= kMaxCommandDelta;
+        return kMaxCommandDelta;
+    }
+    if (*value < -kMaxCommandDelta) {
+        *value += kMaxCommandDelta;
+        return -kMaxCommandDelta;
+    }
+    const int out = static_cast<int>(*value);
+    *value = 0;
+    return out;
+}
 
 } // namespace
 
@@ -31,6 +45,13 @@ void AimStream::Start(Sender sender) {
     sender_ = std::move(sender);
     sent_.store(0);
     dropped_.store(0);
+    commands_.store(0);
+    failed_.store(0);
+    sent_dx_.store(0);
+    sent_dy_.store(0);
+    // The signed totals restart at zero. A new generation tells the Monitor
+    // trail this is a restart, not a genuine negative movement.
+    generation_.fetch_add(1);
     stop_.store(false);
     timeBeginPeriod(1);
     timer_active_ = true;
@@ -87,28 +108,51 @@ void AimStream::Loop() {
 
     while (!stop_.load()) {
         const std::int64_t now = NowMs();
-        Report report;
-        bool have = false;
+        std::int64_t dx = 0;
+        std::int64_t dy = 0;
+        std::uint64_t reports = 0;
         {
             std::lock_guard<std::mutex> lock(mu_);
-            if (!queue_.empty() && queue_.front().due_ms <= now) {
-                report = queue_.front();
+            // Drain everything that is due, not just one report. A device write
+            // can take longer than 1 ms on a slow link or under load; consuming
+            // only one report per tick would then accumulate a backlog forever
+            // and every later report would be discarded as late.
+            while (!queue_.empty() && queue_.front().due_ms <= now) {
+                const Report report = queue_.front();
                 queue_.pop_front();
-                have = true;
+                dx += report.dx;
+                dy += report.dy;
+                if (report.dx != 0 || report.dy != 0) ++reports;
             }
         }
 
-        if (have) {
-            if (report.due_ms + kMaxLatenessMs < now) {
-                dropped_.fetch_add(1);
-            } else if ((report.dx != 0 || report.dy != 0) && sender_) {
-                sender_(report.dx, report.dy);
-                sent_.fetch_add(1);
+        if ((dx != 0 || dy != 0) && sender_) {
+            // Merge the reports that became due into output commands. The
+            // displacement total is unchanged: the planner's absolute position
+            // still matches the physical camera, only the packet boundaries
+            // move when the link cannot keep the ideal 1 ms cadence.
+            std::int64_t remaining_x = dx;
+            std::int64_t remaining_y = dy;
+            bool ok = true;
+            while (remaining_x != 0 || remaining_y != 0) {
+                const int cmd_x = TakeCommandDelta(&remaining_x);
+                const int cmd_y = TakeCommandDelta(&remaining_y);
+                if (!sender_(cmd_x, cmd_y)) {
+                    ok = false;
+                    break;
+                }
+                sent_dx_.fetch_add(cmd_x);
+                sent_dy_.fetch_add(cmd_y);
+                commands_.fetch_add(1);
             }
-            // A zero report is a real 1 ms texture pause: consume its slot
-            // instead of immediately sending the next sample.
+            if (ok)
+                sent_.fetch_add(reports);
+            else
+                failed_.fetch_add(reports);
         }
 
+        // A zero report is a real 1 ms texture pause: consume its slot instead
+        // of immediately sending the next sample.
         next += std::chrono::milliseconds(1);
         const auto current = clock::now();
         if (next < current - std::chrono::milliseconds(5)) next = current;

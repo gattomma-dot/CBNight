@@ -114,6 +114,7 @@ bool MakcuDevice::TryOpenAt(const std::string& port, int baud, std::string* vers
     if (h == INVALID_HANDLE_VALUE) return false;
     if (!Handshake(h, version)) { CloseHandle(h); return false; }
     handle_.store(h);
+    baud_.store(baud);
     port_name_ = port;
     return true;
 }
@@ -193,6 +194,7 @@ void MakcuDevice::Disconnect() {
         }
     }
     stop_ = false;
+    baud_.store(0);
 
     {
         std::lock_guard<std::mutex> lock(buttons_mu_);

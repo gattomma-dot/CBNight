@@ -35,6 +35,7 @@ struct AbcurvesApi {
     decltype(&::abc_segment_required_capacity) segment_required_capacity = nullptr;
     decltype(&::abc_segment_get_diagnostics) segment_get_diagnostics = nullptr;
     decltype(&::abc_segment_get_state) segment_get_state = nullptr;
+    decltype(&::abc_segment_render) segment_render = nullptr;
 
     decltype(&::abc_renderer_create_embedded) renderer_create_embedded = nullptr;
     decltype(&::abc_renderer_destroy) renderer_destroy = nullptr;

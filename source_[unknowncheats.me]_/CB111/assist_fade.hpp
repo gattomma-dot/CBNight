@@ -3,9 +3,10 @@
 
 namespace cb {
 
-// Five-point Bezier hand-over curve. Weight starts at 1 and reaches 0 at u=1.
-// Interior control points are lightly randomized per engagement, but remain
-// monotonic so the assist never pulls harder as it fades out.
+// Five-point Bezier hand-over curve for the settle/status weight. Weight
+// starts at 1 and reaches 0 at u=1. Interior control points are derived from
+// the engagement seed and remain monotonic, so the reported settle weight
+// never rises. The planner trajectory is not scaled by this curve.
 class AssistFade {
 public:
     void Start(std::uint64_t seed);

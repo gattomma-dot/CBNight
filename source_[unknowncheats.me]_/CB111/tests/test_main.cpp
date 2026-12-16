@@ -22,6 +22,8 @@ void RunAbcurvesTests();
 void RunFadeTests();
 void RunAssistTests();
 void RunStreamTests();
+void RunAimTrailTests();
+void RunLockPolicyTests();
 
 int main() {
     RunHsvTests();
@@ -35,6 +37,8 @@ int main() {
     RunFadeTests();
     RunAssistTests();
     RunStreamTests();
+    RunAimTrailTests();
+    RunLockPolicyTests();
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     if (g_failures) { std::printf("TESTS FAILED\n"); return 1; }
     std::printf("ALL TESTS PASSED\n");

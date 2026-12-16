@@ -48,6 +48,19 @@ Config DefaultConfig() {
     c.colors[0] = ColorPreset{ true, kPresetPurple };
     c.colors[1] = ColorPreset{ true, kPresetYellow };
     c.colors[2] = ColorPreset{ true, kPresetYellow2 };
+
+    // The early defaults were deliberately conservative (35%, 40 ms settle).
+    // New installs now start on the Strong profile: 60% assist, a tighter
+    // band and a faster settle. The Aim tab still exposes Chill/Legit and the
+    // full-blast Blatant profile.
+    c.aim_humanize_ms = 25;
+    c.aim_assist_pct = 60;
+    c.aim_hold_ms = 120;
+    c.aim_deadband_px = 1.5f;
+    c.aim_hysteresis_px = 4.0f;
+    c.aim_max_step = 90;
+    // The axis lock is opt-in: on some firmware it can outlive the engine.
+    c.aim_lock_mouse = false;
     return c;
 }
 
@@ -143,6 +156,7 @@ bool ConfigLoad(const char* path, Config& out) {
     if (!file) return false;
 
     Config c = DefaultConfig();
+    int rev = 0;
     std::string line;
     while (std::getline(file, line)) {
         line = Trim(line);
@@ -153,7 +167,8 @@ bool ConfigLoad(const char* path, Config& out) {
         const std::string key = Trim(line.substr(0, eq));
         const std::string val = Trim(line.substr(eq + 1));
 
-        if (key == "enabled") c.enabled = ToInt(val) != 0;
+        if (key == "config_rev") rev = ToInt(val);
+        else if (key == "enabled") c.enabled = ToInt(val) != 0;
         else if (key == "mode") c.mode = ToInt(val);
         else if (key == "tolerance") c.tolerance = ToFloat(val);
         else if (key == "min_pixels") c.min_pixels = ToInt(val);
@@ -200,6 +215,11 @@ bool ConfigLoad(const char* path, Config& out) {
         // Unknown keys are ignored on purpose (forward compatibility).
     }
 
+    // Older builds shipped the axis lock on. It froze real mice when the
+    // planner stayed in pursuit, so pre-revision files migrate to unlocked;
+    // the toggle must be enabled again explicitly after the upgrade.
+    if (rev < 2) c.aim_lock_mouse = false;
+
     SanitizeConfig(c);
     out = c;
     return true;
@@ -211,6 +231,7 @@ bool ConfigSave(const char* path, const Config& in) {
     if (!file) return false;
 
     file << "# CB 2PC colorbot\n";
+    file << "config_rev=2\n";
     file << "enabled=" << (in.enabled ? 1 : 0) << "\n";
     file << "mode=" << in.mode << "\n";
     file << "tolerance=" << std::fixed << in.tolerance << "\n";
