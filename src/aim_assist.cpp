@@ -357,8 +357,9 @@ void AimAssist::Observe(const AimObservation& observation, std::int64_t now_ms, 
            residual_window_[1].ms <= residual_cutoff_ms) {
         residual_window_.pop_front();
     }
-    bool residual_stable =
+    const bool residual_window_mature =
         now_ms - residual_window_.front().ms >= settle_window_ms;
+    bool residual_stable = residual_window_mature;
     if (residual_stable) {
         float min_x = residual_window_.front().x;
         float max_x = min_x;
@@ -385,8 +386,16 @@ void AimAssist::Observe(const AimObservation& observation, std::int64_t now_ms, 
     const float dx_counts = pos_x - old_x;
     const float dy_counts = pos_y - old_y;
     const float motion_counts = std::sqrt(dx_counts * dx_counts + dy_counts * dy_counts);
-    const bool settled = now_ms - last_submit_ms_ >= settle_window_ms &&
-                         motion_counts <= kSettledMotionCounts && residual_stable;
+    const bool settle_window_elapsed = now_ms - last_submit_ms_ >= settle_window_ms;
+    const bool motion_settled = motion_counts <= kSettledMotionCounts;
+    // Large residuals (clearly outside the hysteresis band): re-arm once the
+    // planner has finished the previous flick and we have observed the residual
+    // for a full settle window, even if texture/detection jitter keeps residual
+    // drift above the micro-stability threshold. Small/band-edge residuals keep
+    // the stricter residual-stable gate to avoid micro-hunts.
+    const bool large_residual = radius > hysteresis + 6.0f;
+    const bool settled = settle_window_elapsed && motion_settled &&
+                         (residual_stable || (large_residual && residual_window_mature));
     const bool correction_armed = !have_submitted_target_ || settled;
 
     if (on_target_) {

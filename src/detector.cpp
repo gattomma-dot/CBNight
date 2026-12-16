@@ -16,11 +16,11 @@ struct ComponentStats {
     int max_x = std::numeric_limits<int>::min();
     int min_y = std::numeric_limits<int>::max();
     int max_y = std::numeric_limits<int>::min();
-    // Topmost fragment of a clustered silhouette: its centroid is the head x
-    // used for assisted aim, so a detached arm/torso does not drag the aim
-    // sideways.
+    // Topmost fragment of a clustered silhouette: its centroid is the head
+    // anchor for assisted aim, so a detached arm/torso does not drag aim away.
     int head_min_y = std::numeric_limits<int>::max();
     double head_sum_x = 0.0;
+    double head_sum_y = 0.0;
     int head_count = 0;
 };
 
@@ -237,10 +237,11 @@ Detection Detect(const Frame& frame, const RectI& roi, const cb::HsvRange* range
     // both axes. Components of two different enemies are horizontally much
     // farther apart and stay separate.
     constexpr int kClusterGapX = 10;
-    constexpr int kClusterGapY = 12;
+    constexpr int kClusterGapY = 18;
+    const int component_min_pixels = (std::max)(1, min_pixels / 2);
     g_parent.assign(static_cast<size_t>(label_count) + 1, -1);
     for (int label = 1; label <= label_count; ++label) {
-        if (g_stats[static_cast<size_t>(label)].count >= min_pixels)
+        if (g_stats[static_cast<size_t>(label)].count >= component_min_pixels)
             g_parent[static_cast<size_t>(label)] = label;
     }
     auto find_root = [&](int label) {
@@ -288,9 +289,11 @@ Detection Detect(const Frame& frame, const RectI& roi, const cb::HsvRange* range
         if (s.min_y < c.head_min_y) {
             c.head_min_y = s.min_y;
             c.head_sum_x = s.sum_x;
+            c.head_sum_y = s.sum_y;
             c.head_count = s.count;
         } else if (s.min_y == c.head_min_y) {
             c.head_sum_x += s.sum_x;
+            c.head_sum_y += s.sum_y;
             c.head_count += s.count;
         }
     }
@@ -326,7 +329,9 @@ Detection Detect(const Frame& frame, const RectI& roi, const cb::HsvRange* range
     out.cx = static_cast<float>(
         best.head_count > 0 ? best.head_sum_x / best.head_count
                             : best.sum_x / best.count);
-    out.cy = static_cast<float>(best.sum_y / best.count);
+    out.cy = static_cast<float>(
+        best.head_count > 0 ? best.head_sum_y / best.head_count
+                            : static_cast<float>(best.min_y) + 0.14f * static_cast<float>((std::max)(0, best.max_y - best.min_y)));
     out.pixels = best.count;
     out.top_y = best.min_y;
     out.bottom_y = best.max_y;
