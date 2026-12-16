@@ -47,3 +47,6 @@ tools/*.obj
 
 # local scratch
 /source2/
+
+# local tool state
+.superpowers/
