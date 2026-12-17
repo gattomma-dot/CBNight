@@ -104,6 +104,12 @@ public:
     bool Prewarmed() const { return session_.Prewarmed(); }
     std::uint64_t Reports() const { return reports_; }
     AbcurvesSession::Diagnostics Diagnostics() const { return session_.GetDiagnostics(); }
+    struct DiagCounters {
+        int jumps = 0;
+        float max_dy = 0.0f;
+        int replans = 0;
+    };
+    DiagCounters TakeDiagCounters();
     std::int64_t PlannerTimeUs() const { return session_.PlannerTimeUs(); }
     float LastErrorX() const { return last_error_x_; }
     float LastErrorY() const { return last_error_y_; }
@@ -200,6 +206,15 @@ private:
     float last_target_x_ = 0.0f;
     float last_target_y_ = 0.0f;
     float last_pixels_per_count_ = 0.0f;
+
+    // 1-second diagnostic counters (read/reset by Engine diag logger).
+    bool have_prev_obs_ = false;
+    float prev_obs_x_ = 0.0f;
+    float prev_obs_y_ = 0.0f;
+    int diag_jumps_ = 0;
+    float diag_max_dy_ = 0.0f;
+    int diag_replans_ = 0;
+
     std::uint64_t reports_ = 0;
     std::string status_ = "ABCurves: idle";
 };

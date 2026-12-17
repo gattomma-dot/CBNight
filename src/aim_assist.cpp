@@ -151,6 +151,12 @@ void AimAssist::Shutdown() {
     has_filtered_error_ = false;
     filtered_error_x_ = 0.0f;
     filtered_error_y_ = 0.0f;
+    have_prev_obs_ = false;
+    prev_obs_x_ = 0.0f;
+    prev_obs_y_ = 0.0f;
+    diag_jumps_ = 0;
+    diag_max_dy_ = 0.0f;
+    diag_replans_ = 0;
     fade_weight_ = 0.0f;
     last_error_x_ = 0.0f;
     last_error_y_ = 0.0f;
@@ -224,6 +230,15 @@ bool AimAssist::StartEngagement(std::int64_t now_ms, const AimAssistTuning& tuni
     pending_reports_ = 0;
     residual_window_.clear();
     last_obs_ms_ = 0;
+    has_filtered_error_ = false;
+    filtered_error_x_ = 0.0f;
+    filtered_error_y_ = 0.0f;
+    have_prev_obs_ = false;
+    prev_obs_x_ = 0.0f;
+    prev_obs_y_ = 0.0f;
+    diag_jumps_ = 0;
+    diag_max_dy_ = 0.0f;
+    diag_replans_ = 0;
     fade_weight_ = 1.0f;
     begin_ms_ = now_ms;
     handover_start_ms_ = now_ms;
@@ -253,6 +268,15 @@ void AimAssist::End(std::int64_t now_ms) {
     pending_reports_ = 0;
     residual_window_.clear();
     last_obs_ms_ = 0;
+    has_filtered_error_ = false;
+    filtered_error_x_ = 0.0f;
+    filtered_error_y_ = 0.0f;
+    have_prev_obs_ = false;
+    prev_obs_x_ = 0.0f;
+    prev_obs_y_ = 0.0f;
+    diag_jumps_ = 0;
+    diag_max_dy_ = 0.0f;
+    diag_replans_ = 0;
     fade_weight_ = 0.0f;
     status_ = "ABCurves: idle";
 }
@@ -322,6 +346,18 @@ void AimAssist::Observe(const AimObservation& observation, std::int64_t now_ms, 
 
     last_error_x_ = observation.error_x_px;
     last_error_y_ = observation.error_y_px;
+
+    // 1-second diag counters: track target jumps and max |dy| between observations.
+    if (have_prev_obs_) {
+        const float ddx = observation.error_x_px - prev_obs_x_;
+        const float ddy = observation.error_y_px - prev_obs_y_;
+        if (std::sqrt(ddx * ddx + ddy * ddy) > 6.0f) ++diag_jumps_;
+        const float ady = std::fabs(ddy);
+        if (ady > diag_max_dy_) diag_max_dy_ = ady;
+    }
+    prev_obs_x_ = observation.error_x_px;
+    prev_obs_y_ = observation.error_y_px;
+    have_prev_obs_ = true;
 
     // Angular deadband with hysteresis. Entering the inner circle stops
     // pursuit and starts the hand-over window; leaving the outer circle
@@ -557,6 +593,7 @@ void AimAssist::SubmitPendingTarget(std::int64_t now_ms) {
     last_submit_ms_ = now_ms;
     last_target_x_ = aim_x;
     last_target_y_ = aim_y;
+    ++diag_replans_;
     NoteSessionSuccess();
 }
 
@@ -575,6 +612,17 @@ void AimAssist::SubmitLoss(const AimObservation& observation) {
 
 // A rejected frame is transient: the controller keeps running and the next
 // accepted frame recovers. Do not leave the old error text in the UI/log.
+AimAssist::DiagCounters AimAssist::TakeDiagCounters() {
+    DiagCounters c;
+    c.jumps = diag_jumps_;
+    c.max_dy = diag_max_dy_;
+    c.replans = diag_replans_;
+    diag_jumps_ = 0;
+    diag_max_dy_ = 0.0f;
+    diag_replans_ = 0;
+    return c;
+}
+
 void AimAssist::NoteSessionSuccess() {
     if (status_.find("rejected") == std::string::npos &&
         status_.find("failed") == std::string::npos &&
