@@ -308,6 +308,7 @@ Detection Detect(const Frame& frame, const RectI& roi, const cb::HsvRange* range
 
     int best_cluster = 0;
     float best_dist2 = std::numeric_limits<float>::max();
+    int best_count = 0;
     for (int label = 1; label <= label_count; ++label) {
         if (g_parent[static_cast<size_t>(label)] != label) continue;
         const ComponentStats& c = g_cluster[static_cast<size_t>(label)];
@@ -317,7 +318,11 @@ Detection Detect(const Frame& frame, const RectI& roi, const cb::HsvRange* range
         // quarter of the largest silhouette's pixels before it may win.
         if (static_cast<long long>(c.count) * 4 < static_cast<long long>(largest_count))
             continue;
-        if (c.min_dist2 < best_dist2) {
+        // Prefer the largest cluster (whole silhouette) so nearby fragments do
+        // not steal aim frame-to-frame during motion; break ties by distance.
+        if (c.count > best_count ||
+            (c.count == best_count && c.min_dist2 < best_dist2)) {
+            best_count = c.count;
             best_dist2 = c.min_dist2;
             best_cluster = label;
         }
@@ -331,13 +336,14 @@ Detection Detect(const Frame& frame, const RectI& roi, const cb::HsvRange* range
                             : best.sum_x / best.count);
 
     const int cluster_h = (std::max)(0, best.max_y - best.min_y);
-    const int cluster_w = (std::max)(0, best.max_x - best.min_x);
     const float anatomical_y =
         static_cast<float>(best.min_y) + 0.14f * static_cast<float>(cluster_h);
-    if (best.head_count > 0) {
-        const float head_y = static_cast<float>(best.head_sum_y / best.head_count);
-        const bool silhouette_like = (cluster_h >= cluster_w || cluster_h >= 14);
-        out.cy = silhouette_like ? 0.5f * (head_y + anatomical_y) : head_y;
+    if (cluster_h >= 14) {
+        // Stable across flicker: anchor to the full silhouette's top span even
+        // when the head fragment appears/disappears during motion.
+        out.cy = anatomical_y;
+    } else if (best.head_count > 0) {
+        out.cy = static_cast<float>(best.head_sum_y / best.head_count);
     } else {
         out.cy = anatomical_y;
     }

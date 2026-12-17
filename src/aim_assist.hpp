@@ -188,6 +188,9 @@ private:
     };
     std::deque<ResidualSample> residual_window_;
     std::int64_t last_obs_ms_ = 0;
+    bool has_filtered_error_ = false;
+    float filtered_error_x_ = 0.0f;
+    float filtered_error_y_ = 0.0f;
     float fade_weight_ = 0.0f;
     std::int64_t begin_ms_ = 0;
     std::int64_t handover_start_ms_ = 0;

@@ -148,6 +148,9 @@ void AimAssist::Shutdown() {
     pending_reports_ = 0;
     residual_window_.clear();
     last_obs_ms_ = 0;
+    has_filtered_error_ = false;
+    filtered_error_x_ = 0.0f;
+    filtered_error_y_ = 0.0f;
     fade_weight_ = 0.0f;
     last_error_x_ = 0.0f;
     last_error_y_ = 0.0f;
