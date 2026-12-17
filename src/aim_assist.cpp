@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 
 namespace cb {
 namespace {
@@ -52,8 +53,8 @@ int ClampI(int value, int low, int high) {
 }
 
 AimAssistTuning Sanitize(AimAssistTuning tuning) {
-    if (tuning.model_ms != 8 && tuning.model_ms != 16 && tuning.model_ms != 32)
-        tuning.model_ms = 16;
+    // Fixed to 16 ms for this test (no automatic switch to 8/32).
+    tuning.model_ms = 16;
     tuning.humanize_ms = ClampI(tuning.humanize_ms, 10, 250);
     tuning.assist_pct = ClampI(tuning.assist_pct, 0, 100);
     tuning.hold_ms = ClampI(tuning.hold_ms, 0, 3000);
@@ -157,6 +158,9 @@ void AimAssist::Shutdown() {
     diag_jumps_ = 0;
     diag_max_dy_ = 0.0f;
     diag_replans_ = 0;
+    lost_since_ms_ = 0;
+    consecutive_lost_frames_ = 0;
+    sent_history_.clear();
     fade_weight_ = 0.0f;
     last_error_x_ = 0.0f;
     last_error_y_ = 0.0f;
@@ -239,6 +243,9 @@ bool AimAssist::StartEngagement(std::int64_t now_ms, const AimAssistTuning& tuni
     diag_jumps_ = 0;
     diag_max_dy_ = 0.0f;
     diag_replans_ = 0;
+    lost_since_ms_ = 0;
+    consecutive_lost_frames_ = 0;
+    sent_history_.clear();
     fade_weight_ = 1.0f;
     begin_ms_ = now_ms;
     handover_start_ms_ = now_ms;
@@ -277,6 +284,9 @@ void AimAssist::End(std::int64_t now_ms) {
     diag_jumps_ = 0;
     diag_max_dy_ = 0.0f;
     diag_replans_ = 0;
+    lost_since_ms_ = 0;
+    consecutive_lost_frames_ = 0;
+    sent_history_.clear();
     fade_weight_ = 0.0f;
     status_ = "ABCurves: idle";
 }
@@ -314,17 +324,41 @@ void AimAssist::Observe(const AimObservation& observation, std::int64_t now_ms, 
 
     session_.SetRadiansPerNativeCount(NativeRadiansPerCount(tuning_.sens));
 
+    // Track sent counts for spatial latency compensation (capture -> now).
+    sent_history_.push_back(SentSample{ now_ms, observation.sent_dx_counts, observation.sent_dy_counts });
+    while (sent_history_.size() > 2 && (now_ms - sent_history_.front().ms) > 1000) {
+        sent_history_.pop_front();
+    }
+
     if (!observation.found) {
+        // Grace window: ignore brief detection drops (100 ms / 3-4 frames).
+        if (consecutive_lost_frames_ == 0) lost_since_ms_ = now_ms;
+        ++consecutive_lost_frames_;
+        const bool loss_confirmed = (consecutive_lost_frames_ >= 4) ||
+                                    ((now_ms - lost_since_ms_) >= 100);
+        if (!loss_confirmed) {
+            // Keep current engagement/planner state; Tick() owns hold timeout.
+            return;
+        }
         if (have_target_) {
             SubmitLoss(observation);
             have_target_ = false;
         }
         have_pending_target_ = false;
         have_submitted_target_ = false;
+        have_prev_obs_ = false; // prevent stale jump reference on reacquire
+        prev_obs_x_ = 0.0f;
+        prev_obs_y_ = 0.0f;
+        consecutive_lost_frames_ = 0;
+        lost_since_ms_ = 0;
         // Tick() owns the hold timer and ends the engagement if the target
         // does not come back.
         return;
     }
+
+    // Target visible: clear loss grace.
+    consecutive_lost_frames_ = 0;
+    lost_since_ms_ = 0;
 
     last_target_ms_ = now_ms;
 
@@ -344,9 +378,6 @@ void AimAssist::Observe(const AimObservation& observation, std::int64_t now_ms, 
         }
     }
 
-    last_error_x_ = observation.error_x_px;
-    last_error_y_ = observation.error_y_px;
-
     // 1-second diag counters: track target jumps and max |dy| between observations.
     if (have_prev_obs_) {
         const float ddx = observation.error_x_px - prev_obs_x_;
@@ -361,23 +392,67 @@ void AimAssist::Observe(const AimObservation& observation, std::int64_t now_ms, 
     prev_obs_y_ = observation.error_y_px;
     have_prev_obs_ = true;
 
-    // Angular deadband with hysteresis. Entering the inner circle stops
-    // pursuit and starts the hand-over window; leaving the outer circle
-    // resumes it without resetting the planner or the Renderer.
-    const float deadband = tuning_.deadband_px;
-    const float hysteresis = (std::max)(deadband, tuning_.hysteresis_px);
-    const float radius = std::sqrt(observation.error_x_px * observation.error_x_px +
-                                   observation.error_y_px * observation.error_y_px);
-    last_radius_px_ = radius;
-    const bool within_deadband = deadband > 0.0f && radius <= deadband;
-    const bool effectively_on_target = within_deadband;
-    // Corrections below the deadband are handled by the hand-over branch.
-    // When no deadband is configured, require at least one video pixel so
-    // sub-pixel residual noise does not churn corrections forever.
-    const float residual_floor = deadband > 0.0f ? deadband : 1.0f;
+    // --- Latency spatial compensation (capture -> now) BEFORE deadband/hysteresis ---
+    // Use movement actually sent to device as executed/estimated camera motion.
+    // Lookback limited to 60 ms max; compensation clamped to +/-20 px.
+    float comp_error_x_px = observation.error_x_px;
+    float comp_error_y_px = observation.error_y_px;
+    float comp_dx = 0.0f;
+    float comp_dy = 0.0f;
+    const float ppc_for_comp = PixelsPerCount(observation);
+    if (ppc_for_comp > 0.0f && !sent_history_.empty()) {
+        const std::int64_t capture_ms = observation.capture_ms;
+        const std::int64_t max_lookback_ms = 60;
+        std::int64_t lookback_ms = now_ms - capture_ms;
+        if (lookback_ms > max_lookback_ms) lookback_ms = max_lookback_ms;
+        if (lookback_ms < 0) lookback_ms = 0;
+        const std::int64_t comp_from_ms = now_ms - lookback_ms;
+        const SentSample* base = &sent_history_.front();
+        for (const SentSample& s_sample : sent_history_) {
+            if (s_sample.ms <= comp_from_ms) base = &s_sample;
+            else break;
+        }
+        const std::int64_t dx_counts = observation.sent_dx_counts - base->dx;
+        const std::int64_t dy_counts = observation.sent_dy_counts - base->dy; // screen Y down
+        comp_dx = static_cast<float>(dx_counts) * ppc_for_comp;
+        comp_dy = static_cast<float>(dy_counts) * ppc_for_comp;
+        const float max_comp_px = 20.0f;
+        if (comp_dx > max_comp_px) comp_dx = max_comp_px;
+        if (comp_dx < -max_comp_px) comp_dx = -max_comp_px;
+        if (comp_dy > max_comp_px) comp_dy = max_comp_px;
+        if (comp_dy < -max_comp_px) comp_dy = -max_comp_px;
+        comp_error_x_px -= comp_dx;
+        comp_error_y_px -= comp_dy;
+    }
 
-    // Clamp vertical detector output before planning to suppress anchor spikes.
-    float plan_error_y_px = observation.error_y_px;
+    // Quick diag: one line/sec with ppc and average comp delta.
+    {
+        static std::int64_t s_last_log_ms = 0;
+        static double s_sum_ppc = 0.0;
+        static double s_sum_cdx = 0.0;
+        static double s_sum_cdy = 0.0;
+        static int s_n = 0;
+        if (ppc_for_comp > 0.0f) {
+            s_sum_ppc += static_cast<double>(ppc_for_comp);
+            s_sum_cdx += static_cast<double>(comp_dx);
+            s_sum_cdy += static_cast<double>(comp_dy);
+            ++s_n;
+        }
+        if (s_n > 0 && (s_last_log_ms == 0 || (now_ms - s_last_log_ms) >= 1000)) {
+            std::FILE* f = std::fopen("CB-aimdiag.log", "a");
+            if (f) {
+                std::fprintf(f, "t=%lld ppc=%.4f avg_comp_dx=%.2f avg_comp_dy=%.2f n=%d\n",
+                             static_cast<long long>(now_ms),
+                             s_sum_ppc / s_n, s_sum_cdx / s_n, s_sum_cdy / s_n, s_n);
+                std::fclose(f);
+            }
+            s_last_log_ms = now_ms;
+            s_sum_ppc = 0.0; s_sum_cdx = 0.0; s_sum_cdy = 0.0; s_n = 0;
+        }
+    }
+
+    // Clamp vertical detector output BEFORE deadband/hysteresis/planning.
+    float plan_error_y_px = comp_error_y_px;
     if (have_submitted_target_ && had_prev_obs_for_plan) {
         const float dy_px = plan_error_y_px - prev_obs_y_for_plan;
         const float max_dy_px = 40.0f;
@@ -386,11 +461,27 @@ void AimAssist::Observe(const AimObservation& observation, std::int64_t now_ms, 
         }
     }
 
+    last_error_x_ = comp_error_x_px;
+    last_error_y_ = plan_error_y_px;
+
+    // Angular deadband with hysteresis (on compensated + clamped error).
+    const float deadband = tuning_.deadband_px;
+    const float hysteresis = (std::max)(deadband, tuning_.hysteresis_px);
+    const float radius = std::sqrt(comp_error_x_px * comp_error_x_px +
+                                   plan_error_y_px * plan_error_y_px);
+    last_radius_px_ = radius;
+    const bool within_deadband = deadband > 0.0f && radius <= deadband;
+    const bool effectively_on_target = within_deadband;
+    // Corrections below the deadband are handled by the hand-over branch.
+    // When no deadband is configured, require at least one video pixel so
+    // sub-pixel residual noise does not churn corrections forever.
+    const float residual_floor = deadband > 0.0f ? deadband : 1.0f;
+
     // Convert the observed pixel error into the planner's common-count frame
     // once; the same value is used for settle stability and for the target.
     float error_common_x = 0.0f;
     float error_common_y = 0.0f;
-    if (!PixelToCommon(observation, observation.error_x_px, plan_error_y_px,
+    if (!PixelToCommon(observation, comp_error_x_px, plan_error_y_px,
                        &error_common_x, &error_common_y)) {
         status_ = "ABCurves: invalid pixel calibration";
         return;

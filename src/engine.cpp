@@ -457,6 +457,8 @@ void Engine::Loop() {
             observation.receipt_ms = now;
             if (observation.capture_ms > observation.receipt_ms)
                 observation.capture_ms = observation.receipt_ms;
+            observation.sent_dx_counts = aim_stream_.SentDx();
+            observation.sent_dy_counts = aim_stream_.SentDy();
             aim_assist_.Observe(observation, now, aim_held, tuning);
         }
         aim_assist_.Tick(now, aim_held, tuning);

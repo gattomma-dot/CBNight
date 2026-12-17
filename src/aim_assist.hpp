@@ -38,6 +38,10 @@ struct AimObservation {
     float video_hfov_deg = 0.0f;  // legacy fallback when the full-frame fields are absent
     std::int64_t capture_ms = 0;
     std::int64_t receipt_ms = 0;
+    // Cumulative device counts actually sent (screen coords: X right, Y down).
+    // Used for spatial latency compensation (capture -> now).
+    std::int64_t sent_dx_counts = 0;
+    std::int64_t sent_dy_counts = 0;
 };
 
 struct AimPush {
@@ -214,6 +218,18 @@ private:
     int diag_jumps_ = 0;
     float diag_max_dy_ = 0.0f;
     int diag_replans_ = 0;
+
+    // Grace window for transient target loss (avoid immediate reacquire/reset).
+    std::int64_t lost_since_ms_ = 0;
+    int consecutive_lost_frames_ = 0;
+
+    // Sent-count history for spatial latency compensation (capture -> now).
+    struct SentSample {
+        std::int64_t ms = 0;
+        std::int64_t dx = 0;
+        std::int64_t dy = 0;
+    };
+    std::deque<SentSample> sent_history_;
 
     std::uint64_t reports_ = 0;
     std::string status_ = "ABCurves: idle";
