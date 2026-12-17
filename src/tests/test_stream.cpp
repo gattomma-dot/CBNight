@@ -63,12 +63,40 @@ void RunStreamTests() {
     CHECK(stream.Pending() <= cb::AimStream::kMaxPending);
     stream.Clear();
 
-    {   // Bounded queue drops the oldest report, never grows without limit.
+    {   // Bounded queue applies backpressure: it merges oldest reports to
+        // preserve displacement instead of dropping motion at saturation.
         cb::AimStream bounded;
-        for (int i = 0; i < cb::AimStream::kMaxPending + 20; ++i)
-            bounded.PushAt(NowMs() + 10000, i, -i);
-        CHECK(bounded.Pending() == cb::AimStream::kMaxPending);
-        CHECK(bounded.Dropped() == 20);
+        std::mutex mu2;
+        std::int64_t dx_sum = 0;
+        std::int64_t dy_sum = 0;
+        bounded.Start([&](int dx, int dy) {
+            std::lock_guard<std::mutex> lock(mu2);
+            dx_sum += dx;
+            dy_sum += dy;
+            return true;
+        });
+
+        const int n = cb::AimStream::kMaxPending + 20;
+        const std::int64_t base = NowMs() + 5000; // future: won't drain mid-push
+        for (int i = 0; i < n; ++i)
+            bounded.PushAt(base + i, i, -i);
+
+        CHECK(bounded.Pending() <= cb::AimStream::kMaxPending);
+        CHECK(bounded.Pending() < cb::AimStream::kMaxPending); // merged before hard cap
+        // Backpressure merges preserve displacement (counted as merged, not lost).
+
+        // Let the stream drain the scheduled reports.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(8000);
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (bounded.Pending() == 0 && bounded.Sent() > 0) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        bounded.Stop();
+
+        const std::int64_t expected = (static_cast<std::int64_t>(n - 1) * n) / 2;
+        CHECK(dx_sum == expected);
+        CHECK(dy_sum == -expected);
+        CHECK(bounded.Failed() == 0);
     }
 
     {   // A failed device write must not move the Monitor trail.

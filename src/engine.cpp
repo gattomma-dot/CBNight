@@ -626,7 +626,7 @@ void Engine::WriteDiagnostics(const cb::Config& cfg, int64_t now_ms, bool frame_
         "err=%.2f,%.2f engaged=%d pursuing=%d handover=%d deadband=%d weight=%.2f "
         "gen=%llu sent=%llu cmds=%llu failed=%llu pending=%d dropped=%llu "
         "acc=%llu rej=%llu stale=%llu order=%llu dup=%llu obs_pending=%u "
-        "last_rej=%u age_us=%lld planner_us=%lld jumps=%d max_dy=%.1f replan=%d status=\"%.160s\"\n",
+        "last_rej=%u age_us=%lld planner_us=%lld jumps=%d max_dy=%.1f max_dy_clamped=%.1f replan=%d status=\"%.160s\"\n",
         static_cast<long long>(now_ms), cfg.enabled ? 1 : 0, cfg.mode, cfg.source,
         (makcu_ && makcu_->Connected()) ? 1 : 0, makcu_ ? makcu_->Baud() : 0,
         frame_seen ? 1 : 0,
@@ -648,7 +648,7 @@ void Engine::WriteDiagnostics(const cb::Config& cfg, int64_t now_ms, bool frame_
         static_cast<unsigned long long>(diag.duplicates), diag.pending,
         diag.last_rejection, static_cast<long long>(diag.last_age_us),
         static_cast<long long>(aim_assist_.PlannerTimeUs()),
-        dc.jumps, static_cast<double>(dc.max_dy), dc.replans,
+        dc.jumps, static_cast<double>(dc.max_dy), static_cast<double>(dc.max_dy_clamped), dc.replans,
         aim_assist_.Status().c_str());
     std::fflush(diag_file_);
     ++diag_lines_;

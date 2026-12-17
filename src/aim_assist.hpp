@@ -110,7 +110,8 @@ public:
     AbcurvesSession::Diagnostics Diagnostics() const { return session_.GetDiagnostics(); }
     struct DiagCounters {
         int jumps = 0;
-        float max_dy = 0.0f;
+        float max_dy = 0.0f;          // raw frame-to-frame Y delta (px)
+        float max_dy_clamped = 0.0f;  // Y delta after compensation + ?40px clamp (px)
         int replans = 0;
     };
     DiagCounters TakeDiagCounters();
@@ -217,6 +218,7 @@ private:
     float prev_obs_y_ = 0.0f;
     int diag_jumps_ = 0;
     float diag_max_dy_ = 0.0f;
+    float diag_max_dy_clamped_ = 0.0f;
     int diag_replans_ = 0;
 
     // Grace window for transient target loss (avoid immediate reacquire/reset).

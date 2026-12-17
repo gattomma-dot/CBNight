@@ -14,7 +14,8 @@ namespace cb {
 class AimStream {
 public:
     using Sender = std::function<bool(int dx, int dy)>;
-    static constexpr int kMaxPending = 128;   // 128 ms latency budget
+    static constexpr int kMaxPending = 128;   // hard cap (latency budget upper bound)
+    static constexpr int kBackpressureAt = 64; // merge oldest reports before saturation
 
     AimStream() = default;
     ~AimStream();
@@ -48,6 +49,7 @@ private:
         std::int64_t due_ms = 0;
         int dx = 0;
         int dy = 0;
+        std::uint32_t count = 1;   // original reports represented (for coalescing)
     };
 
     void Loop();

@@ -157,6 +157,7 @@ void AimAssist::Shutdown() {
     prev_obs_y_ = 0.0f;
     diag_jumps_ = 0;
     diag_max_dy_ = 0.0f;
+    diag_max_dy_clamped_ = 0.0f;
     diag_replans_ = 0;
     lost_since_ms_ = 0;
     consecutive_lost_frames_ = 0;
@@ -313,10 +314,33 @@ void AimAssist::Observe(const AimObservation& observation, std::int64_t now_ms, 
     if (!engaged_) {
         if (!observation.found) return;
         // Starting inside the deadband would lock the mouse without needing
-        // any correction. Wait until the target leaves it.
+        // any correction. Use latency-compensated error (same basis as the
+        // active path) so raw frame jitter/transport lag doesn't start an
+        // unnecessary engagement.
         if (tuning_.deadband_px > 0.0f) {
-            const float radius = std::sqrt(observation.error_x_px * observation.error_x_px +
-                                           observation.error_y_px * observation.error_y_px);
+            float gate_x = observation.error_x_px;
+            float gate_y = observation.error_y_px;
+            const float ppc = PixelsPerCount(observation);
+            if (ppc > 0.0f && !sent_history_.empty()) {
+                const std::int64_t max_lookback_ms = 60;
+                std::int64_t lookback_ms = now_ms - observation.capture_ms;
+                if (lookback_ms > max_lookback_ms) lookback_ms = max_lookback_ms;
+                if (lookback_ms < 0) lookback_ms = 0;
+                const std::int64_t comp_from_ms = now_ms - lookback_ms;
+                const SentSample* base = &sent_history_.front();
+                for (const SentSample& s_sample : sent_history_) {
+                    if (s_sample.ms <= comp_from_ms) base = &s_sample;
+                    else break;
+                }
+                float cdx = static_cast<float>(observation.sent_dx_counts - base->dx) * ppc;
+                float cdy = static_cast<float>(observation.sent_dy_counts - base->dy) * ppc;
+                const float max_comp_px = 20.0f;
+                cdx = std::clamp(cdx, -max_comp_px, max_comp_px);
+                cdy = std::clamp(cdy, -max_comp_px, max_comp_px);
+                gate_x -= cdx;
+                gate_y -= cdy;
+            }
+            const float radius = std::sqrt(gate_x * gate_x + gate_y * gate_y);
             if (radius <= tuning_.deadband_px) return;
         }
         if (!StartEngagement(now_ms, tuning_)) return;
@@ -379,6 +403,9 @@ void AimAssist::Observe(const AimObservation& observation, std::int64_t now_ms, 
     }
 
     // 1-second diag counters: track target jumps and max |dy| between observations.
+    // Raw delta is measured before latency compensation/clamping (legacy signal).
+    const bool had_prev_obs_for_plan = have_prev_obs_;
+    const float prev_obs_y_for_plan = prev_obs_y_;
     if (have_prev_obs_) {
         const float ddx = observation.error_x_px - prev_obs_x_;
         const float ddy = observation.error_y_px - prev_obs_y_;
@@ -386,8 +413,6 @@ void AimAssist::Observe(const AimObservation& observation, std::int64_t now_ms, 
         const float ady = std::fabs(ddy);
         if (ady > diag_max_dy_) diag_max_dy_ = ady;
     }
-    const float prev_obs_y_for_plan = prev_obs_y_;
-    const bool had_prev_obs_for_plan = have_prev_obs_;
     prev_obs_x_ = observation.error_x_px;
     prev_obs_y_ = observation.error_y_px;
     have_prev_obs_ = true;
@@ -459,6 +484,12 @@ void AimAssist::Observe(const AimObservation& observation, std::int64_t now_ms, 
         if (std::fabs(dy_px) > max_dy_px) {
             plan_error_y_px = prev_obs_y_for_plan + (dy_px > 0.0f ? max_dy_px : -max_dy_px);
         }
+    }
+    // Post-compensation/clamp Y delta: this is the signal actually fed to
+    // deadband/hysteresis/planning (unlike the raw counter above).
+    if (had_prev_obs_for_plan) {
+        const float ady = std::fabs(plan_error_y_px - prev_obs_y_for_plan);
+        if (ady > diag_max_dy_clamped_) diag_max_dy_clamped_ = ady;
     }
 
     last_error_x_ = comp_error_x_px;
@@ -719,9 +750,11 @@ AimAssist::DiagCounters AimAssist::TakeDiagCounters() {
     DiagCounters c;
     c.jumps = diag_jumps_;
     c.max_dy = diag_max_dy_;
+    c.max_dy_clamped = diag_max_dy_clamped_;
     c.replans = diag_replans_;
     diag_jumps_ = 0;
     diag_max_dy_ = 0.0f;
+    diag_max_dy_clamped_ = 0.0f;
     diag_replans_ = 0;
     return c;
 }

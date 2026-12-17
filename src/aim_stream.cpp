@@ -80,16 +80,42 @@ void AimStream::PushAt(std::int64_t due_ms, int dx, int dy) {
     if (due_ms < now) due_ms = now;
 
     std::lock_guard<std::mutex> lock(mu_);
-    while (static_cast<int>(queue_.size()) >= kMaxPending) {
+
+    // Backpressure: when the sender/serial lags, merge the oldest queued
+    // reports into the next instead of letting the queue grow to the hard cap
+    // and then losing motion. Drain already coalesces all due reports into one
+    // command, so this preserves displacement and timing order while bounding
+    // latency. (This also covers the case where drain is blocked in sender_.)
+    while (static_cast<int>(queue_.size()) >= kBackpressureAt && queue_.size() > 1) {
+        queue_[1].dx += queue_[0].dx;
+        queue_[1].dy += queue_[0].dy;
+        queue_[1].count += queue_[0].count;
         queue_.pop_front();
-        dropped_.fetch_add(1);
+        // Merged, not lost: displacement preserved.
     }
+
+    // Hard cap safety (should rarely trigger after the merge above).
+    while (static_cast<int>(queue_.size()) >= kMaxPending && !queue_.empty()) {
+        if (queue_.size() > 1) {
+            queue_[1].dx += queue_[0].dx;
+            queue_[1].dy += queue_[0].dy;
+            queue_[1].count += queue_[0].count;
+            queue_.pop_front();
+            // Merged, not lost.
+        } else {
+            // Single-slot squeeze: nowhere to merge displacement into.
+            dropped_.fetch_add(queue_[0].count);
+            queue_.pop_front();
+            break;
+        }
+    }
+
     // Keep the queue ordered by due time even if the caller submits a batch
     // out of order. Stable for equal deadlines.
     size_t pos = queue_.size();
     while (pos > 0 && queue_[pos - 1].due_ms > due_ms) --pos;
     queue_.insert(queue_.begin() + static_cast<std::ptrdiff_t>(pos),
-                  Report{ due_ms, dx, dy });
+                  Report{ due_ms, dx, dy, 1 });
 }
 
 void AimStream::Clear() {
@@ -122,7 +148,7 @@ void AimStream::Loop() {
                 queue_.pop_front();
                 dx += report.dx;
                 dy += report.dy;
-                if (report.dx != 0 || report.dy != 0) ++reports;
+                reports += report.count;
             }
         }
 
