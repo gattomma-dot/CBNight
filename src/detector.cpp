@@ -329,9 +329,19 @@ Detection Detect(const Frame& frame, const RectI& roi, const cb::HsvRange* range
     out.cx = static_cast<float>(
         best.head_count > 0 ? best.head_sum_x / best.head_count
                             : best.sum_x / best.count);
-    out.cy = static_cast<float>(
-        best.head_count > 0 ? best.head_sum_y / best.head_count
-                            : static_cast<float>(best.min_y) + 0.14f * static_cast<float>((std::max)(0, best.max_y - best.min_y)));
+
+    const int cluster_h = (std::max)(0, best.max_y - best.min_y);
+    const int cluster_w = (std::max)(0, best.max_x - best.min_x);
+    const float anatomical_y =
+        static_cast<float>(best.min_y) + 0.14f * static_cast<float>(cluster_h);
+    if (best.head_count > 0) {
+        const float head_y = static_cast<float>(best.head_sum_y / best.head_count);
+        const bool silhouette_like = (cluster_h >= cluster_w || cluster_h >= 14);
+        out.cy = silhouette_like ? 0.5f * (head_y + anatomical_y) : head_y;
+    } else {
+        out.cy = anatomical_y;
+    }
+
     out.pixels = best.count;
     out.top_y = best.min_y;
     out.bottom_y = best.max_y;

@@ -154,7 +154,7 @@ void RunDetectorTests() {
         const Detection aim = Detect(f, roi, &purple, 1, 3, false, 4, true);
         CHECK(aim.found && aim.pixels == 55);
         CHECK(aim.top_y == 8 && aim.bottom_y == 26);
-        CHECK(aim.cy > 16.0f && aim.cy < 24.0f);
+        CHECK(aim.cy >= 8.0f && aim.cy <= 16.0f);
     }
     {   // Aim regression: a head fragment detached from a wider, lower torso is
         // grouped with it for the bounding box, while cx follows the topmost

@@ -345,6 +345,19 @@ void AimAssist::Observe(const AimObservation& observation, std::int64_t now_ms, 
         return;
     }
 
+    // After the first committed flick, smooth only sudden 1-frame vertical
+    // anchor jumps (head <-> arm) while near crosshair. This keeps normal
+    // convergence fast and avoids slowing vertical tracking.
+    if (have_submitted_target_ && radius < 25.0f && !residual_window_.empty()) {
+        const float prev_y = residual_window_.back().y;
+        const float delta_y = error_common_y - prev_y;
+        const float jump_counts = 12.0f; // ~1-2 native counts at 450px/0.35 sens
+        if (std::fabs(delta_y) > jump_counts) {
+            const float alpha = 0.35f;
+            error_common_y = prev_y + alpha * delta_y;
+        }
+    }
+
     const std::int64_t settle_window_ms =
         static_cast<std::int64_t>(tuning_.latency_ms) + kSettleWindowMarginMs;
     if (now_ms - last_obs_ms_ > kResidualGapResetMs) residual_window_.clear();
