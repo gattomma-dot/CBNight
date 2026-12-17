@@ -25,7 +25,7 @@ constexpr std::uint64_t kPlannerSeed = 7;
 // 256-report humanization texture whose tail keeps moving after the planner
 // position stops, so the window is applied to both the planner position and
 // the observed residual before a correction is armed.
-constexpr std::int64_t kSettleWindowMarginMs = 150;
+constexpr std::int64_t kSettleWindowMarginMs = 50;
 // The learned planner never becomes bit-exact stationary: its hold state
 // micro-moves by a few common counts and the Renderer texture dithers by +-1
 // native count forever. Measure "settled" in common angular counts so a zoomed
@@ -355,6 +355,8 @@ void AimAssist::Observe(const AimObservation& observation, std::int64_t now_ms, 
         const float ady = std::fabs(ddy);
         if (ady > diag_max_dy_) diag_max_dy_ = ady;
     }
+    const float prev_obs_y_for_plan = prev_obs_y_;
+    const bool had_prev_obs_for_plan = have_prev_obs_;
     prev_obs_x_ = observation.error_x_px;
     prev_obs_y_ = observation.error_y_px;
     have_prev_obs_ = true;
@@ -374,11 +376,21 @@ void AimAssist::Observe(const AimObservation& observation, std::int64_t now_ms, 
     // sub-pixel residual noise does not churn corrections forever.
     const float residual_floor = deadband > 0.0f ? deadband : 1.0f;
 
+    // Clamp vertical detector output before planning to suppress anchor spikes.
+    float plan_error_y_px = observation.error_y_px;
+    if (have_submitted_target_ && had_prev_obs_for_plan) {
+        const float dy_px = plan_error_y_px - prev_obs_y_for_plan;
+        const float max_dy_px = 40.0f;
+        if (std::fabs(dy_px) > max_dy_px) {
+            plan_error_y_px = prev_obs_y_for_plan + (dy_px > 0.0f ? max_dy_px : -max_dy_px);
+        }
+    }
+
     // Convert the observed pixel error into the planner's common-count frame
     // once; the same value is used for settle stability and for the target.
     float error_common_x = 0.0f;
     float error_common_y = 0.0f;
-    if (!PixelToCommon(observation, observation.error_x_px, observation.error_y_px,
+    if (!PixelToCommon(observation, observation.error_x_px, plan_error_y_px,
                        &error_common_x, &error_common_y)) {
         status_ = "ABCurves: invalid pixel calibration";
         return;
