@@ -649,6 +649,48 @@ void RunAssistTests() {
         assist.End(lost_ms + 300);
     }
 
+    {   // Confirmed loss then reacquire on a different target while pursuing:
+        // stale residual/cap baseline from the old target must not clamp the
+        // first observation of the new target.
+        cb::AimAssistTuning retarget = MakeTuning();
+        retarget.assist_pct = 60;
+        retarget.humanize_ms = 25;
+        retarget.deadband_px = 1.5f;
+        retarget.hysteresis_px = 4.0f;
+        retarget.hold_ms = 2000;
+
+        const std::int64_t p0 = t0 + 5000;
+        assist.Observe(MakeObservation(p0, 100.0f, 0.0f), p0, true, retarget);
+        CHECK(assist.Engaged());
+        CHECK(assist.Pursuing());
+        PumpEveryMs(assist, p0, p0 + 32, retarget);
+        // Keep observing the old target so baseline/last_obs_ms are fresh.
+        for (std::int64_t t = p0 + 16; t <= p0 + 128; t += 16) {
+            assist.Observe(MakeObservation(t, 100.0f, 0.0f), t, true, retarget);
+            assist.Tick(t, true, retarget);
+            assist.Pump(t, 0, retarget, [](std::int64_t, int, int) {});
+        }
+        CHECK(assist.Pursuing());
+
+        // Confirmed loss (>=4 frames) while pursuing.
+        for (int i = 1; i <= 4; ++i) {
+            cb::AimObservation lost = MakeObservation(p0 + 128 + i, 0.0f, 0.0f);
+            lost.found = false;
+            assist.Observe(lost, p0 + 128 + i, true, retarget);
+        }
+        CHECK(assist.Engaged());
+
+        // Reacquire on a different target/direction shortly after loss.
+        const std::int64_t reacq = p0 + 144;
+        assist.Observe(MakeObservation(reacq, -80.0f, 0.0f), reacq, true, retarget);
+        CHECK(assist.Engaged());
+        CHECK(assist.Pursuing());
+        CHECK(std::fabs(assist.LastErrorX() - (-80.0f)) < 1.0f);
+        CHECK(std::fabs(assist.LastErrorY() - 0.0f) < 1.0f);
+
+        assist.End(reacq + 10);
+    }
+
     {   // A delayed frame is placed at the planner's capture-time virtual
         // position. The receipt-time camera has already moved, so resolving the
         // stale relative error there would make a stationary target run away.

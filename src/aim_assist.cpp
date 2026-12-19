@@ -165,6 +165,7 @@ void AimAssist::Shutdown() {
     diag_replans_ = 0;
     lost_since_ms_ = 0;
     consecutive_lost_frames_ = 0;
+    just_reacquired_ = false;
     sent_history_.clear();
     fade_weight_ = 0.0f;
     last_error_x_ = 0.0f;
@@ -254,6 +255,7 @@ bool AimAssist::StartEngagement(std::int64_t now_ms, const AimAssistTuning& tuni
     diag_replans_ = 0;
     lost_since_ms_ = 0;
     consecutive_lost_frames_ = 0;
+    just_reacquired_ = false;
     sent_history_.clear();
     fade_weight_ = 1.0f;
     begin_ms_ = now_ms;
@@ -299,6 +301,7 @@ void AimAssist::End(std::int64_t now_ms) {
     diag_replans_ = 0;
     lost_since_ms_ = 0;
     consecutive_lost_frames_ = 0;
+    just_reacquired_ = false;
     sent_history_.clear();
     fade_weight_ = 0.0f;
     status_ = "ABCurves: idle";
@@ -383,6 +386,10 @@ void AimAssist::Observe(const AimObservation& observation, std::int64_t now_ms, 
                 fade_weight_ = 1.0f;
                 residual_window_.clear();
             }
+            // Next found frame may be a different target; drop stale pursuit state.
+            just_reacquired_ = true;
+            have_pending_target_ = false;
+            last_obs_ms_ = 0;
             return;
         }
         if (have_target_) {
@@ -391,11 +398,12 @@ void AimAssist::Observe(const AimObservation& observation, std::int64_t now_ms, 
         }
         have_pending_target_ = false;
         have_submitted_target_ = false;
+        just_reacquired_ = true; // confirmed loss: next target is a fresh pursuit
         have_prev_obs_ = false; // prevent stale raw-jump reference on reacquire
         prev_obs_x_ = 0.0f;
         prev_obs_y_ = 0.0f;
-        // Keep plan_y_baseline_ across confirmed loss so the first reacquired
-        // frame is still Y-clamped against the last planned target position.
+        // plan_y_baseline_/residual_window_ are reset on reacquire (just_reacquired_)
+        // so a new target is not clamped/mixed with old-target state.
         consecutive_lost_frames_ = 0;
         lost_since_ms_ = 0;
         // Tick() owns the hold timer and ends the engagement if the target
@@ -404,6 +412,7 @@ void AimAssist::Observe(const AimObservation& observation, std::int64_t now_ms, 
     }
 
     // Target visible: clear loss grace.
+    const bool was_lost = (consecutive_lost_frames_ > 0) || (lost_since_ms_ != 0);
     consecutive_lost_frames_ = 0;
     lost_since_ms_ = 0;
 
@@ -423,6 +432,25 @@ void AimAssist::Observe(const AimObservation& observation, std::int64_t now_ms, 
             handover_ = false;
             fade_weight_ = 1.0f;
         }
+        just_reacquired_ = true;
+    } else if (was_lost) {
+        // Found again after a grace/confirmed loss gap: treat as retarget.
+        just_reacquired_ = true;
+    }
+
+    if (just_reacquired_) {
+        // Pursuit retarget/reacquire: do not inherit old target residual/cap
+        // baseline or pending plan. Settled gate contract remains unchanged.
+        just_reacquired_ = false;
+        residual_window_.clear();
+        have_pending_target_ = false;
+        have_prev_obs_ = false;
+        prev_obs_x_ = 0.0f;
+        prev_obs_y_ = 0.0f;
+        have_plan_y_baseline_ = false;
+        plan_y_baseline_ = 0.0f;
+        prev_plan_error_x_ = 0.0f;
+        last_obs_ms_ = 0;
     }
 
     // 1-second diag counters: track target jumps and max |dy| between observations.

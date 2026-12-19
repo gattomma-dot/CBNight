@@ -229,6 +229,9 @@ private:
     // Grace window for transient target loss (avoid immediate reacquire/reset).
     std::int64_t lost_since_ms_ = 0;
     int consecutive_lost_frames_ = 0;
+    // Reacquire/retarget marker (pursuit): next found frame must discard stale
+    // residual/cap baseline from a previous target.
+    bool just_reacquired_ = false;
 
     // Sent-count history for spatial latency compensation (capture -> now).
     struct SentSample {
