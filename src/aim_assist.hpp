@@ -156,7 +156,7 @@ public:
 private:
     bool StartEngagement(std::int64_t now_ms, const AimAssistTuning& tuning);
     void BeginHandover(std::int64_t now_ms);
-    void SubmitPendingTarget(std::int64_t now_ms);
+    void SubmitPendingTarget(std::int64_t now_ms, float gain_override = -1.0f);
     void SubmitLoss(const AimObservation& observation);
     void NoteSessionSuccess();
     void UpdateFade(std::int64_t now_ms);
@@ -216,6 +216,11 @@ private:
     bool have_prev_obs_ = false;
     float prev_obs_x_ = 0.0f;
     float prev_obs_y_ = 0.0f;
+    // Clamp baseline (post-compensation planned Y). Preserved across confirmed
+    // target loss so the first reacquired frame can still be clamped.
+    bool have_plan_y_baseline_ = false;
+    float plan_y_baseline_ = 0.0f;
+    float prev_plan_error_x_ = 0.0f;
     int diag_jumps_ = 0;
     float diag_max_dy_ = 0.0f;
     float diag_max_dy_clamped_ = 0.0f;

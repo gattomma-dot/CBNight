@@ -477,14 +477,37 @@ void Engine::Loop() {
                                                   last_motion_ms_);
         SetMouseLock(lock_now);
 
-        aim_assist_.Pump(now, aim_stream_.Pending(), tuning,
-                         [this](std::int64_t due_ms, int dx, int dy) {
-                             aim_stream_.PushAt(due_ms, dx, dy);
-                         });
+        // Anti-stall trim only (old/stale backlog). Keep enough queued reports
+        // for smooth 1ms output; NEVER reset ABCurves planner state.
+        aim_stream_.Trim(now, 64, 120);
+
+        // Backpressure: pause generation when queue is saturated, resume when drained.
+        int pending_now = aim_stream_.Pending();
+        if (aim_backpressure_) {
+            if (pending_now <= 16) aim_backpressure_ = false;
+        } else if (pending_now > 32) {
+            aim_backpressure_ = true;
+        }
+        if (!aim_backpressure_) {
+            // Pump while there is room; no fixed 2-cycle cap when queue is healthy.
+            for (int pump_i = 0; pump_i < 8 && aim_stream_.Pending() <= 24; ++pump_i) {
+                const std::uint64_t before_gen = aim_assist_.Reports();
+                const int before_pending = aim_stream_.Pending();
+                aim_assist_.Pump(now, before_pending, tuning,
+                                 [this](std::int64_t due_ms, int dx, int dy) {
+                                     aim_stream_.PushAt(due_ms, dx, dy);
+                                 });
+                const bool made_progress =
+                    (aim_assist_.Reports() != before_gen) ||
+                    (aim_stream_.Pending() != before_pending);
+                if (!made_progress) break;
+            }
+        }
 
         const bool aim_engaged = aim_assist_.Engaged();
         if (was_aim_engaged_ && !aim_engaged) {
             aim_stream_.Clear();
+            aim_backpressure_ = false;
             last_motion_ms_ = 0;
             lock_policy_.Reset();
             SetMouseLock(false);
@@ -620,11 +643,17 @@ void Engine::WriteDiagnostics(const cb::Config& cfg, int64_t now_ms, bool frame_
 
     const cb::AbcurvesSession::Diagnostics diag = aim_assist_.Diagnostics();
     const cb::AimAssist::DiagCounters dc = aim_assist_.TakeDiagCounters();
+    const std::uint64_t coalesced_total = aim_stream_.Coalesced();
+    // Delta since previous 1s diag line (counter resets on AimStream::Start()).
+    const std::uint64_t coalesced_delta =
+        (coalesced_total >= diag_last_coalesced_) ? (coalesced_total - diag_last_coalesced_)
+                                                  : coalesced_total;
+    diag_last_coalesced_ = coalesced_total;
     std::fprintf(
         diag_file_,
         "t=%lld enabled=%d mode=%d source=%d makcu=%d baud=%d frame=%d aim_held=%d found=%d "
         "err=%.2f,%.2f engaged=%d pursuing=%d handover=%d deadband=%d weight=%.2f "
-        "gen=%llu sent=%llu cmds=%llu failed=%llu pending=%d dropped=%llu "
+        "gen=%llu sent=%llu cmds=%llu failed=%llu pending=%d dropped=%llu coalesced=%llu "
         "acc=%llu rej=%llu stale=%llu order=%llu dup=%llu obs_pending=%u "
         "last_rej=%u age_us=%lld planner_us=%lld jumps=%d max_dy=%.1f max_dy_clamped=%.1f replan=%d status=\"%.160s\"\n",
         static_cast<long long>(now_ms), cfg.enabled ? 1 : 0, cfg.mode, cfg.source,
@@ -641,6 +670,7 @@ void Engine::WriteDiagnostics(const cb::Config& cfg, int64_t now_ms, bool frame_
         static_cast<unsigned long long>(aim_stream_.Failed()),
         aim_stream_.Pending(),
         static_cast<unsigned long long>(aim_stream_.Dropped()),
+        static_cast<unsigned long long>(coalesced_delta),
         static_cast<unsigned long long>(diag.accepted),
         static_cast<unsigned long long>(diag.rejected),
         static_cast<unsigned long long>(diag.stale),

@@ -174,6 +174,7 @@ private:
     cb::AimTrail aim_trail_;
     cb::AimTrailCursor trail_cursor_;
     bool was_aim_engaged_ = false;
+    bool aim_backpressure_ = false;
 
     // Last detection is reused between video frames. The humanizer must run
     // continuously even when the i3 takes 100 ms to deliver the next frame.
@@ -217,4 +218,5 @@ private:
     std::FILE* diag_file_ = nullptr;
     std::int64_t last_diag_ms_ = 0;
     int diag_lines_ = 0;
+    std::uint64_t diag_last_coalesced_ = 0;
 };

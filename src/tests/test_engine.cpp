@@ -20,6 +20,18 @@ static Detection DetBox(float cx, float cy, int top_y, int bottom_y) {
     return d;
 }
 
+// Detector provides a top-fixed head anchor in cy (engine uses det.cy directly).
+static Detection DetTopFixed(float cx, int top_y, int bottom_y) {
+    Detection d = Det(cx, 0.0f);
+    d.top_y = top_y;
+    d.bottom_y = bottom_y;
+    const int h = bottom_y > top_y ? (bottom_y - top_y) : 0;
+    const float head_off = 5.0f < (static_cast<float>(h) * 0.20f) ? 5.0f
+                                                                   : (static_cast<float>(h) * 0.20f);
+    d.cy = static_cast<float>(top_y) + head_off;
+    return d;
+}
+
 void RunEngineTests() {
     {   // The aim observation timestamp is the estimated camera pose behind
         // the pixels, not the decode time. It must carry the same latency the
@@ -131,26 +143,25 @@ void RunEngineTests() {
         CHECK(up.aim_error_y < 0.0f);
         CHECK(down.aim_error_y > 0.0f);
     }
-    {   // Head anchor: the aim target is the upper part of the silhouette, not
-        // its centroid. Here the body centroid is 20 px below the crosshair but
-        // the head is above it, so the error must point up.
+    {   // Head anchor: detector emits a top-fixed head anchor in cy.
+        // Engine must use det.cy directly (not recompute from bottom_y).
         EngineState st; BindState b{true, false};
-        EngineOut o = Decide(cfg, DetBox(960, 560, 480, 620), none, b, 1920, 1080,
+        EngineOut o = Decide(cfg, DetTopFixed(960, 480, 620), none, b, 1920, 1080,
                              st, 16, false);
         CHECK(o.aim_error_px_y < 0.0f);
         CHECK(o.aim_error_px_y > -60.0f);
     }
-    {   // The lower-body outline frequently detaches from the torso component
-        // (more than the detector's 2 px bridge). The head top stays put, so the
-        // aim anchor must not jump with the centroid when that happens.
+    {   // Lower-body outline can detach from torso (more than detector bridge).
+        // Top-fixed detector anchor (same min_y) must keep aim stable despite
+        // bottom/centroid changes.
         EngineState a, b2; BindState b{true, false};
-        const EngineOut full = Decide(cfg, DetBox(960, 560, 480, 620), none, b,
+        const EngineOut full = Decide(cfg, DetTopFixed(960, 480, 620), none, b,
                                       1920, 1080, a, 16, false);
-        const EngineOut torso = Decide(cfg, DetBox(960, 531, 480, 587), none, b,
+        const EngineOut torso = Decide(cfg, DetTopFixed(960, 480, 587), none, b,
                                        1920, 1080, b2, 16, false);
         CHECK(full.aim_error_px_y < 0.0f);
         CHECK(torso.aim_error_px_y < 0.0f);
-        CHECK(std::fabs(full.aim_error_px_y - torso.aim_error_px_y) <= 8.0f);
+        CHECK(std::fabs(full.aim_error_px_y - torso.aim_error_px_y) <= 1e-3f);
     }
     {   // disabled config never fires or moves
         cb::Config off = cfg; off.enabled = false;

@@ -45,6 +45,7 @@ void AimStream::Start(Sender sender) {
     sender_ = std::move(sender);
     sent_.store(0);
     dropped_.store(0);
+    coalesced_.store(0);
     commands_.store(0);
     failed_.store(0);
     sent_dx_.store(0);
@@ -92,6 +93,7 @@ void AimStream::PushAt(std::int64_t due_ms, int dx, int dy) {
         queue_[1].count += queue_[0].count;
         queue_.pop_front();
         // Merged, not lost: displacement preserved.
+        coalesced_.fetch_add(1);
     }
 
     // Hard cap safety (should rarely trigger after the merge above).
@@ -102,6 +104,7 @@ void AimStream::PushAt(std::int64_t due_ms, int dx, int dy) {
             queue_[1].count += queue_[0].count;
             queue_.pop_front();
             // Merged, not lost.
+            coalesced_.fetch_add(1);
         } else {
             // Single-slot squeeze: nowhere to merge displacement into.
             dropped_.fetch_add(queue_[0].count);
@@ -116,6 +119,28 @@ void AimStream::PushAt(std::int64_t due_ms, int dx, int dy) {
     while (pos > 0 && queue_[pos - 1].due_ms > due_ms) --pos;
     queue_.insert(queue_.begin() + static_cast<std::ptrdiff_t>(pos),
                   Report{ due_ms, dx, dy, 1 });
+}
+
+void AimStream::Trim(std::int64_t now_ms, int max_pending, std::int64_t max_age_ms) {
+    if (max_pending < 0) max_pending = 0;
+    if (max_age_ms < 0) max_age_ms = 0;
+    std::lock_guard<std::mutex> lock(mu_);
+    const std::int64_t min_due = now_ms - max_age_ms;
+    while (!queue_.empty()) {
+        const Report& r = queue_.front();
+        // Drop stale reports (older than max_age_ms relative to now).
+        if (r.due_ms < min_due) {
+            queue_.pop_front();
+            dropped_.fetch_add(1);
+            continue;
+        }
+        break;
+    }
+    // Keep only the freshest max_pending reports (preserve tail / latest motion).
+    while (static_cast<int>(queue_.size()) > max_pending) {
+        queue_.pop_front();
+        dropped_.fetch_add(1);
+    }
 }
 
 void AimStream::Clear() {

@@ -1156,7 +1156,7 @@ void RunAssistTests() {
     }
 
     {   // Latency widens the settle window: with latency 100 the residual must
-        // stay fixed for 250 ms, not just 150 ms, before hand-over can arm.
+        // stay fixed for latency+margin (100+150=250 ms) before hand-over can arm.
         cb::AimAssist lat_assist;
         std::string lat_error;
         CHECK(lat_assist.Init(kDll, "definitely_missing.profile", 16, &lat_error));

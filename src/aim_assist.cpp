@@ -26,7 +26,7 @@ constexpr std::uint64_t kPlannerSeed = 7;
 // 256-report humanization texture whose tail keeps moving after the planner
 // position stops, so the window is applied to both the planner position and
 // the observed residual before a correction is armed.
-constexpr std::int64_t kSettleWindowMarginMs = 50;
+constexpr std::int64_t kSettleWindowMarginMs = 150;
 // The learned planner never becomes bit-exact stationary: its hold state
 // micro-moves by a few common counts and the Renderer texture dithers by +-1
 // native count forever. Measure "settled" in common angular counts so a zoomed
@@ -43,6 +43,7 @@ constexpr std::int64_t kResidualGapResetMs = 150;
 // leaving a fixed fraction unapplied would keep the target outside the
 // deadband and cause repeat corrections.
 constexpr float kCorrectionGain = 1.0f;
+
 
 float ClampF(float value, float low, float high) {
     return value < low ? low : (value > high ? high : value);
@@ -155,6 +156,9 @@ void AimAssist::Shutdown() {
     have_prev_obs_ = false;
     prev_obs_x_ = 0.0f;
     prev_obs_y_ = 0.0f;
+    have_plan_y_baseline_ = false;
+    plan_y_baseline_ = 0.0f;
+    prev_plan_error_x_ = 0.0f;
     diag_jumps_ = 0;
     diag_max_dy_ = 0.0f;
     diag_max_dy_clamped_ = 0.0f;
@@ -241,8 +245,12 @@ bool AimAssist::StartEngagement(std::int64_t now_ms, const AimAssistTuning& tuni
     have_prev_obs_ = false;
     prev_obs_x_ = 0.0f;
     prev_obs_y_ = 0.0f;
+    have_plan_y_baseline_ = false;
+    plan_y_baseline_ = 0.0f;
+    prev_plan_error_x_ = 0.0f;
     diag_jumps_ = 0;
     diag_max_dy_ = 0.0f;
+    diag_max_dy_clamped_ = 0.0f;
     diag_replans_ = 0;
     lost_since_ms_ = 0;
     consecutive_lost_frames_ = 0;
@@ -282,8 +290,12 @@ void AimAssist::End(std::int64_t now_ms) {
     have_prev_obs_ = false;
     prev_obs_x_ = 0.0f;
     prev_obs_y_ = 0.0f;
+    have_plan_y_baseline_ = false;
+    plan_y_baseline_ = 0.0f;
+    prev_plan_error_x_ = 0.0f;
     diag_jumps_ = 0;
     diag_max_dy_ = 0.0f;
+    diag_max_dy_clamped_ = 0.0f;
     diag_replans_ = 0;
     lost_since_ms_ = 0;
     consecutive_lost_frames_ = 0;
@@ -361,7 +373,16 @@ void AimAssist::Observe(const AimObservation& observation, std::int64_t now_ms, 
         const bool loss_confirmed = (consecutive_lost_frames_ >= 4) ||
                                     ((now_ms - lost_since_ms_) >= 100);
         if (!loss_confirmed) {
-            // Keep current engagement/planner state; Tick() owns hold timeout.
+            // Keep engagement alive, but discard on-target/handover continuity.
+            // Hysteresis applies only while continuously visible; a brief dropout
+            // during/after hand-over must not leave an engaged+idle stuck state.
+            if (on_target_ || handover_ || !pursuing_) {
+                on_target_ = false;
+                handover_ = false;
+                pursuing_ = true;
+                fade_weight_ = 1.0f;
+                residual_window_.clear();
+            }
             return;
         }
         if (have_target_) {
@@ -370,9 +391,11 @@ void AimAssist::Observe(const AimObservation& observation, std::int64_t now_ms, 
         }
         have_pending_target_ = false;
         have_submitted_target_ = false;
-        have_prev_obs_ = false; // prevent stale jump reference on reacquire
+        have_prev_obs_ = false; // prevent stale raw-jump reference on reacquire
         prev_obs_x_ = 0.0f;
         prev_obs_y_ = 0.0f;
+        // Keep plan_y_baseline_ across confirmed loss so the first reacquired
+        // frame is still Y-clamped against the last planned target position.
         consecutive_lost_frames_ = 0;
         lost_since_ms_ = 0;
         // Tick() owns the hold timer and ends the engagement if the target
@@ -404,8 +427,8 @@ void AimAssist::Observe(const AimObservation& observation, std::int64_t now_ms, 
 
     // 1-second diag counters: track target jumps and max |dy| between observations.
     // Raw delta is measured before latency compensation/clamping (legacy signal).
-    const bool had_prev_obs_for_plan = have_prev_obs_;
-    const float prev_obs_y_for_plan = prev_obs_y_;
+    const bool had_plan_y_baseline = have_plan_y_baseline_;
+    const float plan_y_baseline = plan_y_baseline_;
     if (have_prev_obs_) {
         const float ddx = observation.error_x_px - prev_obs_x_;
         const float ddy = observation.error_y_px - prev_obs_y_;
@@ -476,29 +499,41 @@ void AimAssist::Observe(const AimObservation& observation, std::int64_t now_ms, 
         }
     }
 
-    // Clamp vertical detector output BEFORE deadband/hysteresis/planning.
+    // Proportional vector cap BEFORE deadband/hysteresis/planning.
+    // Limits per-frame target delta while preserving direction (no Y-only cut).
+    // High speed cap keeps initial snap fast; baseline survives confirmed loss.
+    float plan_error_x_px = comp_error_x_px;
     float plan_error_y_px = comp_error_y_px;
-    if (have_submitted_target_ && had_prev_obs_for_plan) {
-        const float dy_px = plan_error_y_px - prev_obs_y_for_plan;
-        const float max_dy_px = 40.0f;
-        if (std::fabs(dy_px) > max_dy_px) {
-            plan_error_y_px = prev_obs_y_for_plan + (dy_px > 0.0f ? max_dy_px : -max_dy_px);
+    const std::int64_t dt_ms_cap = (std::max<std::int64_t>)(1, (std::min<std::int64_t>)(100, now_ms - last_obs_ms_));
+    if (had_plan_y_baseline) {
+        const float dx_px = comp_error_x_px - prev_plan_error_x_;
+        const float dy_px = comp_error_y_px - plan_y_baseline;
+        const float dist_px = std::sqrt(dx_px * dx_px + dy_px * dy_px);
+        // 3.0 px/ms => fast initial acquisition; dt clamped to avoid spikes/stalls.
+        const float max_step_px = 3.0f * static_cast<float>(dt_ms_cap);
+        if (dist_px > max_step_px && dist_px > 1e-3f) {
+            const float scale = max_step_px / dist_px;
+            plan_error_x_px = prev_plan_error_x_ + dx_px * scale;
+            plan_error_y_px = plan_y_baseline + dy_px * scale;
         }
     }
-    // Post-compensation/clamp Y delta: this is the signal actually fed to
-    // deadband/hysteresis/planning (unlike the raw counter above).
-    if (had_prev_obs_for_plan) {
-        const float ady = std::fabs(plan_error_y_px - prev_obs_y_for_plan);
+
+    // Post-compensation/cap delta (vector magnitude) for diagnostics.
+    if (had_plan_y_baseline) {
+        const float ady = std::fabs(plan_error_y_px - plan_y_baseline);
         if (ady > diag_max_dy_clamped_) diag_max_dy_clamped_ = ady;
     }
+    plan_y_baseline_ = plan_error_y_px;
+    prev_plan_error_x_ = plan_error_x_px;
+    have_plan_y_baseline_ = true;
 
-    last_error_x_ = comp_error_x_px;
+    last_error_x_ = plan_error_x_px;
     last_error_y_ = plan_error_y_px;
 
-    // Angular deadband with hysteresis (on compensated + clamped error).
+    // Angular deadband with hysteresis (on compensated + vector-capped error).
     const float deadband = tuning_.deadband_px;
     const float hysteresis = (std::max)(deadband, tuning_.hysteresis_px);
-    const float radius = std::sqrt(comp_error_x_px * comp_error_x_px +
+    const float radius = std::sqrt(plan_error_x_px * plan_error_x_px +
                                    plan_error_y_px * plan_error_y_px);
     last_radius_px_ = radius;
     const bool within_deadband = deadband > 0.0f && radius <= deadband;
@@ -512,24 +547,12 @@ void AimAssist::Observe(const AimObservation& observation, std::int64_t now_ms, 
     // once; the same value is used for settle stability and for the target.
     float error_common_x = 0.0f;
     float error_common_y = 0.0f;
-    if (!PixelToCommon(observation, comp_error_x_px, plan_error_y_px,
+    if (!PixelToCommon(observation, plan_error_x_px, plan_error_y_px,
                        &error_common_x, &error_common_y)) {
         status_ = "ABCurves: invalid pixel calibration";
         return;
     }
 
-    // After the first committed flick, smooth only sudden 1-frame vertical
-    // anchor jumps (head <-> arm) while near crosshair. This keeps normal
-    // convergence fast and avoids slowing vertical tracking.
-    if (have_submitted_target_ && radius < 25.0f && !residual_window_.empty()) {
-        const float prev_y = residual_window_.back().y;
-        const float delta_y = error_common_y - prev_y;
-        const float jump_counts = 12.0f; // ~1-2 native counts at 450px/0.35 sens
-        if (std::fabs(delta_y) > jump_counts) {
-            const float alpha = 0.35f;
-            error_common_y = prev_y + alpha * delta_y;
-        }
-    }
 
     const std::int64_t settle_window_ms =
         static_cast<std::int64_t>(tuning_.latency_ms) + kSettleWindowMarginMs;
@@ -679,7 +702,7 @@ void AimAssist::UpdateFade(std::int64_t now_ms) {
     if (u >= 1.0f) fade_weight_ = 0.0f;
 }
 
-void AimAssist::SubmitPendingTarget(std::int64_t now_ms) {
+void AimAssist::SubmitPendingTarget(std::int64_t now_ms, float gain_override) {
     if (!have_pending_target_) return;
     const std::int64_t capture_us = SessionTimeUs(pending_capture_ms_);
     // A deferred target is only handed to the planner when we submit it; using
@@ -709,9 +732,10 @@ void AimAssist::SubmitPendingTarget(std::int64_t now_ms) {
     const float configured = static_cast<float>(tuning_.assist_pct) / 100.0f;
     const float ppc = last_pixels_per_count_ > 0.0f ? last_pixels_per_count_ : 0.0f;
     const float rem_native = ppc > 0.0f ? (last_radius_px_ / ppc) : (last_radius_px_ > 0.0f ? 1000.0f : 0.0f);
-    const float gain = have_submitted_target_
+    float gain = have_submitted_target_
         ? ((rem_native > 2.0f) ? kCorrectionGain : configured)
         : configured;
+    if (gain_override >= 0.0f) gain = gain_override;
     float aim_x = anchor_x + gain * (pending_target_x_ - anchor_x);
     float aim_y = anchor_y + gain * (pending_target_y_ - anchor_y);
 
@@ -833,6 +857,8 @@ void AimAssist::Pump(std::int64_t now_ms, int pending_reports, const AimAssistTu
         const bool moving = dx != 0 || dy != 0;
         if (!pursuing_ && !moving) continue;
 
+        // Never drop moving samples after NextSegment/RenderSegment consumed them:
+        // that desyncs planner state from actual mouse motion and causes bursts.
         if (push) push(due_ms, dx, dy);
         if (moving) {
             ++reports_;

@@ -7,19 +7,11 @@
 
 namespace {
 
-// The detected component is the enemy highlight silhouette. Its centroid sits
-// at chest/waist height, and the lower-body outline can break away from the
-// torso component (the detector bridges only a few pixels), which moves that
-// centroid up and down between frames. The top of the component is the head in
-// both cases. Head height is roughly 16% of a standing silhouette; anchoring
-// there aims at the head and is immune to the leg fragment detaching.
-constexpr float kAimHeadFraction = 0.16f;
-
+// Detector provides a stable top-fixed head anchor in det.cy (top band /
+// fixed offset from min_y). Do NOT recompute from bottom_y because body/leg
+// silhouette flicker moves bottom_y and makes vertical aim oscillate.
 float AimAnchorY(const Detection& det) {
-    if (det.bottom_y <= det.top_y) return det.cy;
-    const float top = static_cast<float>(det.top_y);
-    const float bottom = static_cast<float>(det.bottom_y);
-    return std::clamp(top + (bottom - top) * kAimHeadFraction, top, bottom);
+    return det.cy;
 }
 
 } // namespace

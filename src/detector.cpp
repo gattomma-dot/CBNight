@@ -331,21 +331,25 @@ Detection Detect(const Frame& frame, const RectI& roi, const cb::HsvRange* range
 
     const ComponentStats& best = g_cluster[static_cast<size_t>(best_cluster)];
     out.found = true;
+    const int cluster_h = (std::max)(0, best.max_y - best.min_y);
+
+    // X anchor: prefer head fragment centroid; fallback to cluster centroid.
     out.cx = static_cast<float>(
         best.head_count > 0 ? best.head_sum_x / best.head_count
                             : best.sum_x / best.count);
 
-    const int cluster_h = (std::max)(0, best.max_y - best.min_y);
-    const float anatomical_y =
-        static_cast<float>(best.min_y) + 0.14f * static_cast<float>(cluster_h);
+    // Y anchor (top-fixed): top-of-silhouette band + conservative fixed offset.
+    // Do NOT use bottom_y-proportional anchor (leg flicker makes it oscillate).
     if (cluster_h >= 14) {
-        // Stable across flicker: anchor to the full silhouette's top span even
-        // when the head fragment appears/disappears during motion.
-        out.cy = anatomical_y;
+        // Conservative top band: slightly below min_y so we don't bias too high.
+        constexpr float kHeadOffsetPx = 5.0f;
+        const float top = static_cast<float>(best.min_y);
+        const float h = static_cast<float>(cluster_h);
+        out.cy = top + std::min(kHeadOffsetPx, h * 0.20f);
     } else if (best.head_count > 0) {
         out.cy = static_cast<float>(best.head_sum_y / best.head_count);
     } else {
-        out.cy = anatomical_y;
+        out.cy = static_cast<float>(best.min_y) + 0.14f * static_cast<float>(cluster_h);
     }
 
     out.pixels = best.count;
