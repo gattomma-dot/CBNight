@@ -736,6 +736,59 @@ void RunAssistTests() {
         assist.End(rearmed_ms + 10);
     }
 
+    {   // Capture/planner delta compensation: when planner commit is ahead of
+        // wall-clock session time, receipt is clamped to planner time; capture
+        // must shift by the same delta so ABCurves observation age is not
+        // inflated by mixed timelines (and capture_us==0 stays a sentinel).
+        cb::AimAssist a;
+        std::string err2;
+        CHECK(a.Init(kDll, "definitely_missing.profile", 16, &err2));
+        cb::AimAssistTuning t = MakeTuning();
+        t.latency_ms = 0;
+        t.assist_pct = 100;
+        t.humanize_ms = 25;
+        t.deadband_px = 0.0f;
+        t.hysteresis_px = 0.0f;
+        t.hold_ms = 5000;
+
+        const std::int64_t b = t0 + 20000;
+        a.Observe(MakeObservation(b, 100.0f, 0.0f), b, true, t);
+        CHECK(a.Engaged());
+        // Advance planner to a committed block end (planner timeline can run
+        // ahead of wall-clock session time by block commit).
+        a.Pump(b, 0, t, [](std::int64_t, int, int) {});
+        const std::int64_t planner_us = a.PlannerTimeUs();
+        CHECK(planner_us > (std::int64_t)15000);
+
+        // Confirmed loss so next acquisition submits immediately (no settle gate).
+        for (int i = 1; i <= 4; ++i) {
+            cb::AimObservation lost = MakeObservation(b + i, 0.0f, 0.0f);
+            lost.found = false;
+            a.Observe(lost, b + i, true, t);
+        }
+        CHECK(a.Engaged());
+
+        // Reacquire at wall clock b+5 (session_us=5000us) while planner is ahead.
+        // Real capture age is 0ms; without compensation age inflates by
+        // (planner_us - session_us).
+        const std::int64_t reacq = b + 5;
+        cb::AimObservation obs = MakeObservation(reacq, 80.0f, 0.0f);
+        obs.capture_ms = reacq;
+        obs.receipt_ms = reacq;
+        a.Observe(obs, reacq, true, t);
+        CHECK(a.Engaged());
+        CHECK(a.Pursuing());
+
+        const auto d = a.Diagnostics();
+        CHECK(d.last_age_us >= 0);
+        CHECK(d.last_age_us < 15000);
+        CHECK(d.rejected == 0);
+        CHECK(d.stale == 0);
+
+        a.End(reacq);
+        a.Shutdown();
+    }
+
     {   // A delayed frame is placed at the planner's capture-time virtual
         // position. The receipt-time camera has already moved, so resolving the
         // stale relative error there would make a stationary target run away.

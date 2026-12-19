@@ -757,7 +757,7 @@ void AimAssist::UpdateFade(std::int64_t now_ms) {
 
 void AimAssist::SubmitPendingTarget(std::int64_t now_ms, float gain_override) {
     if (!have_pending_target_) return;
-    const std::int64_t capture_us = SessionTimeUs(pending_capture_ms_);
+    std::int64_t capture_us = SessionTimeUs(pending_capture_ms_);
     // A deferred target is only handed to the planner when we submit it; using
     // its old frame receipt would place it behind already committed output.
     std::int64_t receipt_us = SessionTimeUs(now_ms);
@@ -766,7 +766,17 @@ void AimAssist::SubmitPendingTarget(std::int64_t now_ms, float gain_override) {
     // back receipts older than already committed output; place the submission
     // at the next uncommitted planner time instead of behind its clock.
     const std::int64_t committed_us = session_.PlannerTimeUs();
-    if (receipt_us < committed_us) receipt_us = committed_us;
+    if (receipt_us < committed_us) {
+        const std::int64_t delta_us = committed_us - receipt_us;
+        receipt_us = committed_us;
+        // Preserve real capture->receipt age when receipt is clamped to planner
+        // time (planner commit can run ahead of wall-clock session time).
+        // Keep capture_us==0 sentinel (session start / unknown) untouched.
+        if (capture_us > 0) {
+            capture_us += delta_us;
+            if (capture_us > receipt_us) capture_us = receipt_us;
+        }
+    }
     if (receipt_us < capture_us) receipt_us = capture_us;
 
     // Strength is a proportional target in the absolute frame. Anchor on the
@@ -810,8 +820,17 @@ void AimAssist::SubmitPendingTarget(std::int64_t now_ms, float gain_override) {
 
 void AimAssist::SubmitLoss(const AimObservation& observation) {
     if (!planner_has_target_) return;
-    const std::int64_t capture_us = SessionTimeUs(observation.capture_ms);
+    std::int64_t capture_us = SessionTimeUs(observation.capture_ms);
     std::int64_t receipt_us = SessionTimeUs(observation.receipt_ms);
+    const std::int64_t committed_us = session_.PlannerTimeUs();
+    if (receipt_us < committed_us) {
+        const std::int64_t delta_us = committed_us - receipt_us;
+        receipt_us = committed_us;
+        if (capture_us > 0) {
+            capture_us += delta_us;
+            if (capture_us > receipt_us) capture_us = receipt_us;
+        }
+    }
     if (receipt_us < capture_us) receipt_us = capture_us;
     if (session_.SubmitUnavailable(capture_us, receipt_us)) {
         planner_has_target_ = false;
