@@ -691,6 +691,51 @@ void RunAssistTests() {
         assist.End(reacq + 10);
     }
 
+    {   // Short motion-quiet window: after a committed correction goes
+        // quiet, a stable large residual must re-arm without waiting for the
+        // full settle_window_ms planner-motion lookback tail. Full settle gate
+        // (elapsed + residual maturity/stability) remains required.
+        cb::AimAssistTuning t = MakeTuning();
+        t.latency_ms = 100;      // settle_window_ms = latency+margin = 250
+        t.assist_pct = 60;
+        t.humanize_ms = 25;
+        t.deadband_px = 1.5f;
+        t.hysteresis_px = 4.0f;
+        t.hold_ms = 2000;
+
+        const std::int64_t q0 = t0 + 8000;
+        assist.Observe(MakeObservation(q0, 30.0f, 0.0f), q0, true, t);
+        CHECK(assist.Engaged());
+        CHECK(assist.Pursuing());
+        PumpEveryMs(assist, q0, q0 + 16, t);
+        const float first_target = assist.LastTargetX();
+        CHECK(first_target > 1.0f);
+
+        // Stable residual outside hysteresis+large-residual threshold.
+        // settle_window_elapsed at q0+250, residual matures at q0+266.
+        // Planner motion from the 30px correction quiets recently before the
+        // full 250ms lookback tail expires; short motion window should re-arm.
+        std::int64_t rearmed_ms = 0;
+        for (std::int64_t tm = q0 + 16; tm <= q0 + 700; tm += 16) {
+            assist.Observe(MakeObservation(tm, 15.0f, 0.0f), tm, true, t);
+            assist.Tick(tm, true, t);
+            assist.Pump(tm, 0, t, [](std::int64_t, int, int) {});
+            if (rearmed_ms == 0 && std::fabs(assist.LastTargetX() - first_target) > 1e-3f) {
+                rearmed_ms = tm;
+                break;
+            }
+        }
+        std::printf("motion-quiet rearm: first_target=%.2f rearmed=%lld delta=%lld\n",
+                    static_cast<double>(first_target),
+                    static_cast<long long>(rearmed_ms),
+                    static_cast<long long>(rearmed_ms - q0));
+        CHECK(rearmed_ms > 0);
+        // Armed on/near first settled opportunity (not waiting for full motion tail).
+        CHECK(rearmed_ms <= q0 + 352);
+
+        assist.End(rearmed_ms + 10);
+    }
+
     {   // A delayed frame is placed at the planner's capture-time virtual
         // position. The receipt-time camera has already moved, so resolving the
         // stale relative error there would make a stationary target run away.

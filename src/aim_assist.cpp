@@ -27,6 +27,11 @@ constexpr std::uint64_t kPlannerSeed = 7;
 // position stops, so the window is applied to both the planner position and
 // the observed residual before a correction is armed.
 constexpr std::int64_t kSettleWindowMarginMs = 150;
+// Short planner-motion quiet lookback for re-arm decisions. The full
+// settle_window_ms (latency+margin) still gates elapsed time and residual
+// maturity; only "planner has stopped moving" uses this shorter window so
+// pursuit->tracking re-arms sooner after motion actually quiets.
+constexpr std::int64_t kMotionQuietWindowMs = 80;
 // The learned planner never becomes bit-exact stationary: its hold state
 // micro-moves by a few common counts and the Renderer texture dithers by +-1
 // native count forever. Measure "settled" in common angular counts so a zoomed
@@ -617,14 +622,23 @@ void AimAssist::Observe(const AimObservation& observation, std::int64_t now_ms, 
     // counts. The planner's own hold micro-motion and the Renderer texture
     // dither stay inside this band; a real flick is far above it.
     const std::int64_t planner_us = session_.PlannerTimeUs();
+    const std::int64_t motion_window_ms =
+        (std::min<std::int64_t>)(settle_window_ms, kMotionQuietWindowMs);
     float pos_x = 0.0f, pos_y = 0.0f, old_x = 0.0f, old_y = 0.0f;
     session_.PositionAt(planner_us, &pos_x, &pos_y);
     session_.PositionAt(planner_us - settle_window_ms * 1000, &old_x, &old_y);
     const float dx_counts = pos_x - old_x;
     const float dy_counts = pos_y - old_y;
     const float motion_counts = std::sqrt(dx_counts * dx_counts + dy_counts * dy_counts);
+    // Short quiet window for pursuit correction re-arm (motion->quiet->motion).
+    float recent_old_x = 0.0f, recent_old_y = 0.0f;
+    session_.PositionAt(planner_us - motion_window_ms * 1000, &recent_old_x, &recent_old_y);
+    const float recent_dx = pos_x - recent_old_x;
+    const float recent_dy = pos_y - recent_old_y;
+    const float recent_motion_counts = std::sqrt(recent_dx * recent_dx + recent_dy * recent_dy);
     const bool settle_window_elapsed = now_ms - last_submit_ms_ >= settle_window_ms;
     const bool motion_settled = motion_counts <= kSettledMotionCounts;
+    const bool motion_settled_recent = recent_motion_counts <= kSettledMotionCounts;
     // Large residuals (clearly outside the hysteresis band): re-arm once the
     // planner has finished the previous flick and we have observed the residual
     // for a full settle window, even if texture/detection jitter keeps residual
@@ -633,7 +647,18 @@ void AimAssist::Observe(const AimObservation& observation, std::int64_t now_ms, 
     const bool large_residual = radius > hysteresis + 6.0f;
     const bool settled = settle_window_elapsed && motion_settled &&
                          (residual_stable || (large_residual && residual_window_mature));
-    const bool correction_armed = !have_submitted_target_ || settled;
+    // Pursuit/tracking reacquire after a prior submission: allow a shorter
+    // motion-quiet window when only the long motion-lookback tail is still
+    // blocking (planner already quiet recently). Keep full settle_window
+    // elapsed + residual stability; small/noisy/oscillating residuals keep
+    // the full gate.
+    const bool settled_recent =
+        settle_window_elapsed && !motion_settled && motion_settled_recent &&
+        large_residual && residual_stable &&
+        motion_counts <= kSettledMotionCounts * 8.0f;
+    const bool correction_armed =
+        !have_submitted_target_ || settled ||
+        (have_submitted_target_ && !on_target_ && settled_recent);
 
     if (on_target_) {
         if (radius < hysteresis) {
